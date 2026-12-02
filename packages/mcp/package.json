@@ -1,6 +1,6 @@
 {
   "name": "counterdesk-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Ticket-scoped Model Context Protocol tools for the Counterdesk support agent",
   "type": "module",
   "bin": {

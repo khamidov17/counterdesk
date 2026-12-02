@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname } from 'node:path';
@@ -100,64 +100,108 @@ export interface RefundReceipt {
   id: string;
   status: 'succeeded' | 'pending' | 'failed';
 }
-export type RefundGateway = (request: RefundRequest) => Promise<RefundReceipt>;
+export interface RefundGateway {
+  (request: RefundRequest): Promise<RefundReceipt>;
+  reconcile?(request: RefundRequest): Promise<RefundReceipt>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stripeRefundId(value: unknown): value is string {
+  return typeof value === 'string' && /^re_[a-zA-Z0-9]+$/.test(value);
+}
+
+function stripeReceipt(receipt: Record<string, unknown>, request: RefundRequest): RefundReceipt {
+  if (
+    !stripeRefundId(receipt.id) || receipt.amount !== request.amountCents ||
+    receipt.currency !== 'usd' || receipt.payment_intent !== request.paymentIntent ||
+    !isRecord(receipt.metadata) || receipt.metadata.approval_id !== request.approvalId ||
+    (request.providerId && receipt.id !== request.providerId)
+  ) {
+    return fail(502, 'provider_error', 'Unexpected Stripe refund details.');
+  }
+  switch (receipt.status) {
+    case 'succeeded':
+      return { id: receipt.id, status: 'succeeded' };
+    case 'canceled':
+    case 'failed':
+      return { id: receipt.id, status: 'failed' };
+    case 'pending':
+    case 'requires_action':
+      return { id: receipt.id, status: 'pending' };
+    default:
+      return fail(502, 'provider_error', 'Unknown Stripe refund status.');
+  }
+}
 
 export function stripeTestGateway(key: string): RefundGateway {
   if (!/^sk_test_[a-zA-Z0-9]+$/.test(key)) throw new Error('Stripe requires a test secret key.');
-  return async ({ approvalId, paymentIntent, amountCents, providerId }) => {
-    const headers: Record<string, string> = { Authorization: 'Bearer ' + key };
-    const path = providerId ? '/' + encodeURIComponent(providerId) : '';
-    const body = providerId
-      ? undefined
-      : new URLSearchParams({
-          payment_intent: paymentIntent,
-          amount: String(amountCents),
-          'metadata[approval_id]': approvalId,
-        });
-    if (!providerId) headers['Idempotency-Key'] = approvalId;
+  async function readStripe(path: string, init: RequestInit) {
     let response: Response;
     try {
       response = await fetch('https://api.stripe.com/v1/refunds' + path, {
-        method: providerId ? 'GET' : 'POST',
-        headers,
-        body,
-        signal: AbortSignal.timeout(8000),
+        ...init,
+        headers: { Authorization: 'Bearer ' + key, ...init.headers },
+        signal: init.signal ?? AbortSignal.timeout(8000),
         redirect: 'error',
       });
     } catch {
       return fail(503, 'provider_unavailable', 'Stripe did not confirm the refund. Retry this approval.');
     }
     if (!response.ok) {
-      return fail(
-        502,
-        'provider_error',
-        'Stripe could not confirm the refund. Check the Stripe test dashboard.',
-      );
+      await response.body?.cancel();
+      return fail(502, 'provider_error', 'Stripe could not confirm the refund. Check the Stripe test dashboard.');
     }
-    const receipt = (await response.json()) as Record<string, unknown>;
-    if (
-      typeof receipt.id !== 'string' ||
-      !/^re_[a-zA-Z0-9]+$/.test(receipt.id) ||
-      receipt.amount !== amountCents ||
-      receipt.currency !== 'usd' ||
-      receipt.payment_intent !== paymentIntent ||
-      (providerId && receipt.id !== providerId)
-    ) {
-      return fail(502, 'provider_error', 'Unexpected Stripe refund details.');
-    }
-    switch (receipt.status) {
-      case 'succeeded':
-        return { id: receipt.id, status: 'succeeded' };
-      case 'canceled':
-      case 'failed':
-        return { id: receipt.id, status: 'failed' };
-      case 'pending':
-      case 'requires_action':
-        return { id: receipt.id, status: 'pending' };
-      default:
-        return fail(502, 'provider_error', 'Unknown Stripe refund status.');
-    }
+    const data: unknown = await response.json().catch(() => null);
+    if (!isRecord(data)) return fail(502, 'provider_error', 'Unexpected Stripe response.');
+    return data;
+  }
+
+  const gateway: RefundGateway = async (request) => {
+    const receipt = request.providerId
+      ? await readStripe('/' + encodeURIComponent(request.providerId), { method: 'GET' })
+      : await readStripe('', {
+          method: 'POST',
+          headers: { 'Idempotency-Key': request.approvalId },
+          body: new URLSearchParams({
+            payment_intent: request.paymentIntent,
+            amount: String(request.amountCents),
+            'metadata[approval_id]': request.approvalId,
+          }),
+        });
+    return stripeReceipt(receipt, request);
   };
+
+  gateway.reconcile = async (request) => {
+    const query = new URLSearchParams({ payment_intent: request.paymentIntent, limit: '100' });
+    const cursors = new Set<string>();
+    const signal = AbortSignal.timeout(8000);
+    let match: RefundReceipt | undefined;
+    for (;;) {
+      const page = await readStripe('?' + query, { method: 'GET', signal });
+      if (!Array.isArray(page.data) || typeof page.has_more !== 'boolean') {
+        return fail(502, 'provider_error', 'Unexpected Stripe refund list.');
+      }
+      for (const refund of page.data) {
+        if (!isRecord(refund)) return fail(502, 'provider_error', 'Unexpected Stripe refund.');
+        if (!isRecord(refund.metadata) || refund.metadata.approval_id !== request.approvalId) continue;
+        if (match) return fail(409, 'reconciliation_required', 'Multiple Stripe refunds reference this approval.');
+        match = stripeReceipt(refund, request);
+      }
+      if (!page.has_more) break;
+      const cursor = page.data.at(-1)?.id;
+      if (!stripeRefundId(cursor) || cursors.has(cursor)) {
+        return fail(502, 'provider_error', 'Unexpected Stripe pagination cursor.');
+      }
+      cursors.add(cursor);
+      query.set('starting_after', cursor);
+    }
+    if (!match) return fail(409, 'reconciliation_required', 'No matching refund found. Check the Stripe test dashboard.');
+    return match;
+  };
+  return gateway;
 }
 
 export interface ReviewEvent {
@@ -176,6 +220,7 @@ interface Options {
   onReview?: (event: ReviewEvent) => void;
   file: string;
   agentToken: string;
+  agentTicketId?: string;
   reviewerToken: string;
   stripeTestKey?: string;
   stripePaymentIntent?: string;
@@ -217,6 +262,15 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
 export function createHelpdesk(options: Options) {
   if (!options.agentToken || !options.reviewerToken || options.agentToken === options.reviewerToken) {
     throw new Error('Helpdesk requires distinct agent and reviewer credentials.');
+  }
+  // The configured credential belongs to one external MCP host. Other tickets use
+  // process-local credentials minted by the console, outside the model's tool surface.
+  const externalTicket = options.agentTicketId ?? 'T-1001';
+  if (!/^T-\d{4,12}$/.test(externalTicket)) throw new Error('Invalid configured agent ticket');
+  const signingKey = randomBytes(32);
+  function tokenForTicket(ticketId: string): string {
+    if (ticketId === externalTicket) return options.agentToken;
+    return createHmac('sha256', signingKey).update(ticketId).digest('hex');
   }
   const stripe = options.stripeTestKey;
   if (
@@ -410,12 +464,11 @@ export function createHelpdesk(options: Options) {
       return save({ ...item, status: 'processing', startedAt: Date.now() });
     });
     if (a.status !== 'processing') return a;
-    // Stripe may prune idempotency keys after 24 hours. Never resend an uncertain
-    // creation beyond the window; a human must first reconcile the external ledger.
-    if (!a.providerId && Date.now() - a.startedAt! > 23 * 3600_000) {
-      return fail(409, 'reconciliation_required', 'Inspect the payment ledger before further action.');
-    }
-    const receipt = await gateway({
+    // Once the provider may forget a write, recovery must use reads exclusively.
+    const stale = !a.providerId && (!Number.isFinite(a.startedAt) || Date.now() - a.startedAt! >= 23 * 3600_000);
+    const send = stale ? gateway.reconcile : gateway;
+    if (!send) return fail(409, 'reconciliation_required', 'Inspect the payment ledger before further action.');
+    const receipt = await send({
       approvalId: a.id,
       amountCents: a.amountCents!,
       paymentIntent: options.stripePaymentIntent ?? 'demo_' + a.orderId,
@@ -490,17 +543,18 @@ export function createHelpdesk(options: Options) {
     let data: unknown;
     let status = 200;
     try {
+      const ticketId = String(req.headers['x-ticket-id'] ?? '');
       if (
         !secureEqual(
           req.headers.authorization ?? '',
-          'Bearer ' + (tool ? options.agentToken : options.reviewerToken),
+          'Bearer ' + (tool ? tokenForTicket(ticketId) : options.reviewerToken),
         )
       ) {
         fail(401, 'unauthorized', 'Valid credentials are required.');
       }
       if (tool && req.method === 'POST') {
         data = await execute(tool[1]!, await readBody(req), {
-          ticketId: String(req.headers['x-ticket-id'] ?? ''),
+          ticketId,
           idempotencyKey: req.headers['idempotency-key'] as string | undefined,
         });
       } else if (review && req.method === 'POST') {
@@ -528,5 +582,5 @@ export function createHelpdesk(options: Options) {
     return true;
   }
 
-  return { execute, decide, handle, getTicket, listApprovals, close: () => db.close(), paymentMode };
+  return { execute, decide, handle, tokenForTicket, getTicket, listApprovals, close: () => db.close(), paymentMode };
 }

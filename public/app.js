@@ -301,8 +301,9 @@ function approvalTitle(item) {
 }
 function review(item, decision) {
   reviewAction = { id: item.id, decision };
+  const processing = item.status === "processing";
   $("#dialog-title").textContent =
-    decision === "deny" ? "Deny this request?" : "Approve this action?";
+    processing ? "Check this refund’s status?" : decision === "deny" ? "Deny this request?" : "Approve this action?";
   const refundModes = {
     demo: "Local refund simulation",
     "stripe-test": "Stripe test mode",
@@ -321,7 +322,7 @@ function review(item, decision) {
   $("#token").required = !state.reviewerToken;
   $("#token").value = "";
   $("#confirm").textContent =
-    decision === "deny" ? "Deny request" : "Approve action";
+    processing ? "Check provider status" : decision === "deny" ? "Deny request" : "Approve action";
   $("#review-dialog").showModal();
   (state.reviewerToken ? $("#cancel") : $("#token")).focus();
 }

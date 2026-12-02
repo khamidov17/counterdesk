@@ -43,6 +43,7 @@ test('a pending Stripe receipt is retrieved on retry and recorded only after suc
     return Response.json({
       id: 're_unit',
       payment_intent: 'pi_demo',
+      metadata: { approval_id: calls[0][1].body.get('metadata[approval_id]') },
       amount: 1200,
       currency: 'usd',
       status: calls.length === 1 ? 'pending' : 'succeeded',
@@ -67,6 +68,88 @@ test('a pending Stripe receipt is retrieved on retry and recorded only after suc
   assert.equal(init.body.get('payment_intent'), 'pi_demo');
   assert.equal(init.body.get('amount'), '1200');
   assert.equal(desk.getTicket(scope.ticketId).notes.length, 1);
+});
+
+test('a stale Stripe refund is found across pages after restart and settled once', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const dir = mkdtempSync(join(tmpdir(), 'desk-stripe-reconcile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const options = { ...settings, file: join(dir, 'helpdesk.db'), stripeTestKey: 'sk_test_mock', stripePaymentIntent: 'pi_demo' };
+  let desk = createHelpdesk(options);
+  const approval = await desk.execute('request_refund', request, scope);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    calls.push([init.method, pathname, searchParams.get('starting_after')]);
+    if (init.method === 'POST') throw Error('Response lost after refund creation');
+    assert.equal(init.headers['Idempotency-Key'], undefined);
+    const receipt = { id: 're_exact', payment_intent: 'pi_demo', metadata: { approval_id: approval.id }, amount: 1200, currency: 'usd', status: 'pending' };
+    if (pathname === '/v1/refunds/re_exact') return Response.json({ ...receipt, status: 'succeeded' });
+    assert.equal(searchParams.get('payment_intent'), 'pi_demo');
+    assert.equal(searchParams.get('limit'), '100');
+    const cursor = searchParams.get('starting_after');
+    if (!cursor) return Response.json({ has_more: true, data: [{ ...receipt, id: 're_other', metadata: { approval_id: 'unrelated' } }] });
+    assert.equal(cursor, 're_other');
+    return Response.json({ has_more: false, data: [receipt] });
+  });
+  await assert.rejects(desk.decide(approval.id, 'approve'), { code: 'provider_unavailable' });
+  desk.close();
+  now += 24 * 3600_000;
+  desk = createHelpdesk(options);
+  t.after(() => desk.close());
+  const pending = await desk.decide(approval.id, 'approve');
+  assert.equal(pending.status, 'processing');
+  assert.equal(pending.providerId, 're_exact');
+  assert.equal((await desk.execute('lookup_order', { orderId: request.orderId }, scope)).refundedCents, 0);
+  assert.equal((await desk.decide(approval.id, 'approve')).status, 'approved');
+  assert.equal((await desk.decide(approval.id, 'approve')).status, 'approved');
+  assert.equal((await desk.execute('lookup_order', { orderId: request.orderId }, scope)).refundedCents, 1200);
+  assert.equal(desk.getTicket(scope.ticketId).notes.length, 1);
+  assert.deepEqual(calls, [
+    ['POST', '/v1/refunds', null],
+    ['GET', '/v1/refunds', null],
+    ['GET', '/v1/refunds', 're_other'],
+    ['GET', '/v1/refunds/re_exact', null],
+  ]);
+});
+
+test('unmatched, conflicting and incomplete Stripe history keeps the stale refund reserved', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const desk = createHelpdesk({ ...settings, stripeTestKey: 'sk_test_mock', stripePaymentIntent: 'pi_demo' });
+  t.after(() => desk.close());
+  const approval = await desk.execute('request_refund', request, scope);
+  const exact = { id: 're_exact', payment_intent: 'pi_demo', metadata: { approval_id: approval.id }, amount: 1200, currency: 'usd', status: 'succeeded' };
+  let creates = 0;
+  let pages = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (init.method === 'POST') {
+      creates++;
+      throw Error('Response lost');
+    }
+    return Response.json(pages.shift());
+  });
+  await assert.rejects(desk.decide(approval.id, 'approve'), { code: 'provider_unavailable' });
+  now += 23 * 3600_000;
+  for (const [expected, responsePages] of [
+    ['reconciliation_required', [{ data: [{ ...exact, metadata: { approval_id: 'another-approval' } }], has_more: false }]],
+    ['provider_error', [{ data: [{ ...exact, payment_intent: 'pi_other' }], has_more: false }]],
+    ['provider_error', [{ data: [{ ...exact, amount: 100 }], has_more: false }]],
+    ['provider_error', [{ data: [{ ...exact, currency: 'eur' }], has_more: false }]],
+    ['reconciliation_required', [{ data: [exact], has_more: true }, { data: [{ ...exact, id: 're_duplicate' }], has_more: false }]],
+    ['provider_error', [{ data: [exact], has_more: true }, { data: [], has_more: true }]],
+  ]) {
+    pages = responsePages;
+    await assert.rejects(desk.decide(approval.id, 'approve'), { code: expected });
+    assert.equal(pages.length, 0);
+    assert.equal(desk.listApprovals()[0].status, 'processing');
+    assert.equal(desk.listApprovals()[0].providerId, undefined);
+    assert.equal((await desk.execute('lookup_order', { orderId: request.orderId }, scope)).refundedCents, 0);
+    await assert.rejects(desk.execute('request_refund', { ...request, amountCents: 4900 }, scope), { code: 'insufficient_balance' });
+  }
+  assert.equal(creates, 1);
+  assert.equal(desk.getTicket(scope.ticketId).notes.length, 0);
 });
 
 test('live credentials are rejected before any network call', () => {

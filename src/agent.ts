@@ -193,6 +193,7 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
     const tools = catalog.filter((t) => allowlist.has(t.name));
     if (!tools.length) throw new Error("No approved tools available");
     const names = new Set(tools.map((t) => t.name));
+    const verifiedOrders = new Set<string>();
     for (let step = 1; step <= maxSteps; step++) {
       // UTF-8 bytes upper-bound byte-pair tokenization. Additional allowance covers chat framing and tool schemas.
       const inputBound =
@@ -287,7 +288,16 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
           const args = JSON.parse(call.arguments);
           if (!args || typeof args !== "object" || Array.isArray(args))
             throw new Error("Invalid tool arguments");
-          return toolClient.callTool(call.name, args, signal, requestId);
+          if (call.name === "request_refund" && !verifiedOrders.has(args.orderId))
+            throw new Error("A refund requires a matching order lookup in this turn");
+          const value = await toolClient.callTool(call.name, args, signal, requestId);
+          if (call.name === "lookup_order") {
+            if (typeof args.orderId !== "string" || !value || typeof value !== "object" ||
+                !("orderId" in value) || value.orderId !== args.orderId)
+              throw new Error("Order lookup returned a mismatched receipt");
+            verifiedOrders.add(args.orderId);
+          }
+          return value;
         },
       );
       const serialized = JSON.stringify(result);
@@ -310,11 +320,22 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
       if (
         call.name === "request_refund" ||
         call.name === "request_account_deletion"
-      )
-        return finish(
-          "approval_required",
-          "The request is waiting for human approval.",
-        );
+      ) {
+        if (!result || typeof result !== "object" || !("status" in result))
+          throw new Error("Missing approval receipt");
+        switch (result.status) {
+          case "pending":
+            return finish("approval_required", "The request is waiting for human approval.");
+          case "processing":
+            return finish("completed", "A reviewer already approved this request. Payment confirmation is pending.");
+          case "approved":
+            return finish("completed", "This request was already approved and completed.");
+          case "denied":
+            return finish("completed", "A reviewer denied this request.");
+          default:
+            return finish("failed", "The helpdesk could not confirm that this action succeeded.");
+        }
+      }
     }
     return finish("step_limit", "The conversation reached its step limit.");
   } catch (err) {

@@ -191,8 +191,12 @@ fault('Time out an unresponsive tool without recording a refund', async h => {
   const actual = await h.mcp()
   let began = false
   const result = await h.ask('Request refund.', {
-    timeoutMs: 50, maxAttempts: 1, provider: scripted(proposal('request_refund', refundArgs)),
-    toolClient: { listTools: actual.listTools, callTool: async () => { began = true; return new Promise(() => {}) } }
+    timeoutMs: 250, maxAttempts: 1, provider: scripted(proposal('lookup_order', { orderId }), proposal('request_refund', refundArgs)),
+    toolClient: { listTools: actual.listTools, callTool: async (name, ...args) => {
+      if (name === 'lookup_order') return actual.callTool(name, ...args)
+      began = true
+      return new Promise(() => {})
+    } }
   })
   assert(began)
   assert.equal(result.status, 'failed')

@@ -27,10 +27,10 @@ const directory = resolve(env.DATA_DIR ?? '.data');
 mkdirSync(directory,{recursive:true,mode:0o700});
 const traces = createTraceStore({file:join(directory,'traces.sqlite'),endpoint:env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT});
 const desk = createHelpdesk({
-  file:join(directory,'helpdesk.sqlite'),agentToken,reviewerToken,
+  file:join(directory,'helpdesk.sqlite'),agentToken,reviewerToken,agentTicketId:env.HELPDESK_TICKET_ID,
   stripeTestKey:env.STRIPE_SECRET_KEY,stripePaymentIntent:env.STRIPE_PAYMENT_INTENT,
   onReview(event) {
-    const trace = traces.begin({conversationId:event.ticketId,ticketId:event.ticketId,name:'Human review'});
+    const trace = traces.begin({conversationId:event.ticketId,ticketId:event.ticketId,name:'Human review',startTime:event.startedAt});
     trace.onEvent({name:'helpdesk.' + event.action,startTime:event.startedAt,endTime:event.startedAt + event.durationMs,
       attributes:{'support.approval.id':event.approvalId,'support.decision':event.decision,'support.status':event.status,
         ...(event.errorCode && {'error.type':event.errorCode})}});
@@ -101,7 +101,7 @@ const server = createServer(async (req,res) => {
         const trace = traces.begin({conversationId:ticketId,ticketId,name:'Agent turn'});
         try {
           const started = Date.now();
-          client = await createMcpClient({env:{HELPDESK_BASE_URL:'http://127.0.0.1:' + address.port,HELPDESK_AGENT_TOKEN:agentToken,HELPDESK_TICKET_ID:ticketId}});
+          client = await createMcpClient({env:{HELPDESK_BASE_URL:'http://127.0.0.1:' + address.port,HELPDESK_AGENT_TOKEN:desk.tokenForTicket(ticketId),HELPDESK_TICKET_ID:ticketId}});
           trace.onEvent({name:'mcp.initialize',startTime:started,endTime:Date.now(),attributes:{}});
           const result = await runAgent({conversationId:ticketId,message,history:history(ticketId),toolClient:client,
             provider,budgetUsd,ledger,onEvent:trace.onEvent});

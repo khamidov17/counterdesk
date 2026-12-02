@@ -13,7 +13,7 @@ Install the resulting tarball in an empty directory to exercise the same binary 
 ```sh
 npm login
 npm publish --access public
-npm view counterdesk-mcp@0.1.0 version dist.integrity
+npm view counterdesk-mcp@0.1.1 version dist.integrity
 ```
 
 For later versions, enable an npm trusted publisher for the GitHub repository and workflow file `npm-release.yml`. Bump the package version and update its changelog. Tag that commit with the matching `vX.Y.Z`, then dispatch **Publish MCP to npm** against that tag. The workflow checks the tag, runs verification, and publishes with provenance. npm release versions are immutable.

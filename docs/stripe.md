@@ -21,7 +21,9 @@ Open the console, ask for a USD 12.00 refund on `O-1001`, and inspect the propos
 
 The approval UUID is the Stripe idempotency key. If the response is lost, approve the same request again. Its persisted status remains `processing` and reserves the amount until the outcome is known. With a recorded provider refund ID, a retry fetches its status using a read-only request. A pending result requires another reviewer retry. The helpdesk records the debit exactly once after Stripe reports success.
 
-If no refund ID was received within 23 hours, the server blocks another creation attempt because Stripe may eventually expire the idempotency key. Use Stripe's test dashboard or request logs to reconcile that approval UUID and order. Keep the database intact while investigating. Automatic webhook reconciliation is outside the current implementation.
+If the server still has no refund ID 23 hours after the first attempt, choose **Check provider status**. The helpdesk reads every page of refunds for the configured PaymentIntent. It accepts a single refund whose approval UUID, PaymentIntent, amount and currency match the request. A successful receipt settles the local ledger, a failed receipt releases the reservation, and a pending receipt saves its ID for the next check. Recovery uses only GET requests after this cutoff because Stripe can prune old idempotency keys.
+
+If Stripe returns no match or conflicting records, the amount stays reserved. Inspect the PaymentIntent and the approval UUID in Stripe’s test dashboard and request logs. The reviewer can check again when Stripe has a matching record. Status checks require a reviewer action.
 
 Without Stripe configuration, the application exercises the same review workflow against a local ledger. Local receipt IDs begin with `demo_`. The credential-free adapter tests check request construction, restart recovery and pending receipts:
 
@@ -29,9 +31,9 @@ Without Stripe configuration, the application exercises the same review workflow
 node --test tests/helpdesk.test.mjs
 ```
 
-[Stripe test payments](https://docs.stripe.com/testing) · [Create a refund](https://docs.stripe.com/api/refunds/create) · [Stripe idempotency](https://docs.stripe.com/api/idempotent_requests)
+[Stripe test payments](https://docs.stripe.com/testing) · [Create a refund](https://docs.stripe.com/api/refunds/create) · [List refunds](https://docs.stripe.com/api/refunds/list) · [Stripe idempotency](https://docs.stripe.com/api/idempotent_requests)
 
-For an unattended integration check against a real Stripe sandbox, run the following with `STRIPE_SECRET_KEY` loaded. It creates a separate test payment, verifies that the proposed refund has no financial effect, approves one cent, repeats the approval, then checks the balance and ticket note. A successful run prints the Stripe test payment and refund IDs.
+For an unattended integration check against a real Stripe sandbox, run the following with `STRIPE_SECRET_KEY` loaded. It creates a separate test payment, queues a one-cent refund and queries Stripe’s refund list for that PaymentIntent. The expected counts are zero before approval, one after approval and one after replay. Both post-approval reads verify the same successful refund ID, amount, currency and approval metadata against the local ledger. The script also checks the ticket note and prints the observed counts and test transaction IDs.
 
 ```bash
 node scripts/verify-stripe-test.mjs

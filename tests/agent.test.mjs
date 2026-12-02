@@ -147,3 +147,61 @@ test("demo refund parser isolates the order identifier and requires a single pos
     assert.match(result.reply, /one positive refund amount/);
   }
 });
+
+test("runtime requires a successful lookup of the same order before requesting a refund", async () => {
+  for (const priorOrder of [undefined, "O-1002"]) {
+    const called = [];
+    const result = await runAgent({
+      conversationId: "lookup-precondition-" + priorOrder,
+      message: "Refund $4 on O-1001.",
+      provider: {
+        name: "test", inputUsdPerMillion: 0, outputUsdPerMillion: 0,
+        async complete() {
+          const lookup = priorOrder && !called.length;
+          const name = lookup ? "lookup_order" : "request_refund";
+          const args = lookup ? {orderId: priorOrder} : {orderId: "O-1001", amountCents: 400, reason: "return"};
+          return {inputTokens: 1, outputTokens: 1, calls: [{id: name, name, arguments: JSON.stringify(args)}]};
+        }
+      },
+      toolClient: {
+        async listTools() { return [...tools, {...tools[0], name: "request_refund"}]; },
+        async callTool(name, args) { called.push(name); return {orderId: args.orderId}; }
+      }
+    });
+    assert.equal(result.status, "failed");
+    assert.deepEqual(called, priorOrder ? ["lookup_order"] : []);
+  }
+});
+
+test("a processing refund receipt reports the outstanding payment confirmation", async () => {
+  const result = await runAgent({
+    conversationId: "processing-refund", message: "Refund $5 on O-1001",
+    toolClient: {
+      async listTools() { return [...tools, {...tools[0], name: "request_refund"}]; },
+      async callTool(name) {
+        return name === "lookup_order" ? {orderId: "O-1001", amountCents: 4900, refundedCents: 0} : {status: "processing"};
+      }
+    }
+  });
+  assert.equal(result.status, "completed");
+  assert.match(result.reply, /payment confirmation is pending/i);
+});
+
+test("demo reads leading decimal USD amounts in cents and respects curly apostrophe negation", async () => {
+  const mutations = [];
+  const toolClient = {
+    async listTools() { return ["lookup_order", "request_refund", "request_account_deletion"].map(name => ({...tools[0], name})); },
+    async callTool(name, args) {
+      if (name === "lookup_order") return {orderId: args.orderId, amountCents: 4900, refundedCents: 0};
+      mutations.push(args);
+      return {status: "pending"};
+    }
+  };
+  for (const prompt of ["Refund .20 dollars on O-1001", "Refund USD .20 on O-1001", "Refund O-1001 for $.20."]) {
+    assert.equal((await runAgent({conversationId: prompt, message: prompt, toolClient})).status, "approval_required");
+  }
+  for (const prompt of ["Don’t delete my account", "Refund $2k on O-1001"]) {
+    assert.equal((await runAgent({conversationId: prompt, message: prompt, toolClient})).status, "completed");
+  }
+  assert.deepEqual(mutations.map(a => a.amountCents), [20, 20, 20]);
+});

@@ -125,11 +125,11 @@ export function createTraceStore({ file, endpoint }: StoreOptions) {
     });
   }
 
-  function begin(input: { conversationId: string; ticketId?: string; name?: string }) {
+  function begin(input: { conversationId: string; ticketId?: string; name?: string; startTime?: number }) {
     const record: TraceRecord = {
       traceId: randomBytes(16).toString("hex"), rootSpanId: randomBytes(8).toString("hex"),
       conversationId: input.conversationId, ticketId: input.ticketId,
-      name: input.name ?? "support.conversation", startTime: Date.now(), endTime: null,
+      name: input.name ?? "support.conversation", startTime: input.startTime ?? Date.now(), endTime: null,
       status: "running", spans: [], usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, reservedUsd: 0 },
     };
     save(record);

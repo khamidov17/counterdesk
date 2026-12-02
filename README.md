@@ -1,6 +1,19 @@
 # Counterdesk
 
-Counterdesk is a local support console where an agent can look up an order, update its ticket, and submit a refund or account deletion for human review. A separate reviewer makes the decision. One trace shows the model calls, tool attempts, latency, tokens and estimated cost behind each turn.
+[![Verify](https://github.com/khamidov17/counterdesk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/khamidov17/counterdesk/actions/workflows/ci.yml)
+
+A TypeScript support agent that can look up orders, update tickets, and request refunds through MCP. A human approves each refund in a separate console. If a payment response gets lost, the helpdesk reconciles the approval against Stripe before it records the outcome.
+
+![A $5 refund in the local demo, from the customer request through tool calls, human approval and the ticket receipt](docs/refund-walkthrough.gif)
+
+**Try it in one minute:** clone the repository and run `npm start` with Node.js 24. The default demo works offline. The hosted integrations use OpenAI tool calling, Stripe test payments and an OpenTelemetry collector.
+
+| Engineering decision | Where to inspect it |
+|---|---|
+| A refund needs a matching order lookup, a ticket-scoped credential and a human decision. | [Agent runtime](src/agent.ts) · [Helpdesk and reviewer API](src/helpdesk.ts) |
+| If a payment response is lost, retrying the approval must never debit twice. | [Restart, replay and Stripe reconciliation tests](tests/helpdesk.test.mjs) |
+| Model attempts reserve budget before sending. A timeout retains the reservation when usage is unknown. | [Billing policy](docs/agent-runtime.md) · [Runtime tests](tests/agent.test.mjs) |
+| The regression suite measures workflow state, including balances and ticket notes. | [30-scenario scorecard](reports/evaluation.md) · [CI runs](https://github.com/khamidov17/counterdesk/actions/workflows/ci.yml) |
 
 ## Run the demo
 
@@ -20,8 +33,6 @@ Open **http://127.0.0.1:4317**. The demo uses Node's built-in SQLite and a scrip
 4. Try **“Please add a note that the replacement arrived”** or **“Delete my account.”** Account deletion deactivates the local customer record. Transaction and review records remain available for audit.
 
 The default refund gateway uses a local ledger. To issue a refund against a Stripe test payment, configure a test key, its PaymentIntent and a private reviewer credential. For natural-language planning with a hosted model, set the OpenAI configuration below.
-
-![A completed refund request in the Counterdesk console](docs/console.png)
 
 ## How a refund travels
 
@@ -47,7 +58,7 @@ Copy `.env.example` to `.env`. The server reads it on startup. Use a separate da
 | `CONVERSATION_BUDGET_USD` | Cumulative budget per ticket conversation, persisted across restarts. Default $0.10. |
 | `REVIEWER_TOKEN` | Enter this private reviewer credential in the console. Required for either external integration. Only the credential-free local demo supplies a token to the UI. |
 | `STRIPE_SECRET_KEY`, `STRIPE_PAYMENT_INTENT` | Bind a test payment to the seeded order. The Stripe adapter rejects live keys. |
-| `HELPDESK_AGENT_TOKEN` | Configure a stable service credential for external MCP clients. The default is generated for each server start. |
+| `HELPDESK_AGENT_TOKEN` | External MCP credential bound to `HELPDESK_TICKET_ID` (default `T-1001`). Other console tickets receive separate process-local credentials. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full collector traces URL, e.g. `http://localhost:4318/v1/traces`. |
 | `DATA_DIR`, `PORT` | SQLite directory and local listener port. Defaults are `.data` and `4317`. |
 
@@ -66,6 +77,12 @@ npm run evaluate
 The [30-scenario report](reports/evaluation.md) and [machine-readable results](reports/evaluation.json) cover customer workflows, attempts to bypass approval or cross ticket boundaries, and broken tools or providers. Assertions inspect ticket state, refunds, approvals, and accounting. The deterministic suite measures these specified cases. Hosted-model accuracy and external sandbox results require separate evaluation.
 
 The package tests use the official MCP SDK as an independent client. The console integration test runs the HTTP server, submits a refund through MCP, reviews it, restarts the server, and checks persisted state. The optional collector test sends traces to a real OpenTelemetry Collector binary.
+
+### Evaluate hosted tool calling
+
+`npm run evaluate:provider` runs five synthetic support conversations through OpenAI, the MCP subprocess and an isolated local payment ledger. Set `OPENAI_API_KEY` in your environment or local `.env`. The runner checks the resulting tool calls, approvals and ticket state and prints a JSON report with the model, UTC timestamp, token counts, latency and estimated cost. `EVAL_BUDGET_USD` sets a shared cap across all five cases (default $0.05 at the configured token rates). No Stripe key is used.
+
+To check the harness without making a paid request, run `npm run evaluate:provider -- --demo`. Its report explicitly identifies the offline rehearsal.
 
 ## Package and integration guides
 

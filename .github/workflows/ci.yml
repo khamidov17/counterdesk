@@ -15,5 +15,6 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run evaluate
+      - run: node scripts/evaluate-provider.mjs --demo
       - run: npm pack --dry-run
         working-directory: packages/mcp

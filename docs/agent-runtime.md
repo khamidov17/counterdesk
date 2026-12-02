@@ -1,6 +1,6 @@
 # Agent runtime
 
-Each conversation turn discovers the ticket's tools through MCP. The planner chooses one tool at a time. A successful lookup or note becomes a tool message on the next model call. A refund or deletion proposal ends the turn immediately so the customer sees the approval state. Subsequent turns receive the customer-facing transcript. The dashboard runs the human review endpoint separately with a reviewer credential.
+Each conversation turn discovers the ticket's tools through MCP. The planner chooses one tool at a time. Before dispatching a refund, the runtime requires a successful lookup of the same order in that turn, even if the model proposes the refund directly. A successful lookup or note becomes a tool message on the next model call. A refund or deletion proposal ends the turn immediately so the customer sees the approval state. Subsequent turns receive the customer-facing transcript. The dashboard runs the human review endpoint separately with a reviewer credential.
 
 ## Local demonstration
 

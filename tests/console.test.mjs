@@ -12,7 +12,7 @@ test('console routes share a durable ticket, trace and review history across res
   let child;
   let base;
   async function start() {
-    child = spawn(process.execPath,['src/server.ts'],{env:{PATH:process.env.PATH,PORT:'0',DATA_DIR:directory},stdio:['ignore','pipe','pipe']});
+    child = spawn(process.execPath,['src/server.ts'],{env:{PATH:process.env.PATH,PORT:'0',DATA_DIR:directory,HELPDESK_AGENT_TOKEN:'external-test-token'},stdio:['ignore','pipe','pipe']});
     for await (const line of createInterface({input:child.stdout})) {
       const match = line.match(/ready at (http:\/\/127\.0\.0\.1:\d+)/);
       if (match) {base = match[1];return;}
@@ -30,6 +30,12 @@ test('console routes share a durable ticket, trace and review history across res
     await start();
     assert.equal((await fetch(base+'/')).status,200);
     assert.equal((await post('/api/run',{}, {Origin:'https://example.org'})).status,403);
+    const scopedHeaders = {Authorization:'Bearer external-test-token','X-Ticket-Id':'T-1001'};
+    assert.equal((await post('/api/tools/lookup_order',{orderId:'O-1001'},scopedHeaders)).status,200);
+    assert.equal((await post('/api/tools/lookup_order',{orderId:'O-1002'},
+      {...scopedHeaders,'X-Ticket-Id':'T-1002'})).status,401);
+    const other = await post('/api/run',{ticketId:'T-1002',message:'Look up O-1002'});
+    assert.match((await other.json()).reply,/paid/);
     const run = await post('/api/run',{ticketId:'T-1001',message:'Please refund $7 on O-1001.'});
     assert.equal((await run.json()).status,'approval_required');
     const before = await state();

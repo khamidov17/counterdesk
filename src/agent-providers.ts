@@ -87,7 +87,7 @@ export const demoProvider: Provider = {
   outputUsdPerMillion: 0,
   async complete({ messages }) {
     const userIndex = messages.findLastIndex((m) => m.role === "user");
-    const message = messages[userIndex]?.content ?? "";
+    const message = (messages[userIndex]?.content ?? "").replaceAll("’", "'");
     const results = messages
       .slice(userIndex + 1)
       .filter((m) => m.role === "tool");
@@ -147,7 +147,7 @@ export const demoProvider: Provider = {
         const amountText = message.replace(/\bO-\d+\b/gi, "");
         // Parse one monetary expression. Any leftover digits or currency signs make it ambiguous.
         const amount =
-          /(?:\$\s*(\d+(?:\.\d{1,2})?)|(\d+(?:\.\d{1,2})?)\s*(dollars?|usd|cents?)\b)/i.exec(
+          /(?:(?:\$|\bUSD\s+)\s*(\d+(?:\.\d{1,2})?|\.\d{1,2})(?!\w|\.\d)|(?<![\w.])(\d+(?:\.\d{1,2})?|\.\d{1,2})\s*(dollars?|usd|cents?)\b)/i.exec(
             amountText,
           );
         const fullRequested = /\b(full|entire|whole)\b/i.test(amountText);
