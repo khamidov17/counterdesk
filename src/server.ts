@@ -11,129 +11,227 @@ import { createTraceStore } from './telemetry.ts';
 const env = process.env;
 const port = Number(env.PORT ?? 4317);
 const mode = env.AGENT_PROVIDER ?? 'demo';
-if (!['openai','demo'].includes(mode)) throw new Error('AGENT_PROVIDER must be demo or openai');
-const provider = mode === 'demo' ? demoProvider : openAIProvider({
-  apiKey: env.OPENAI_API_KEY ?? '', model: env.OPENAI_MODEL,
-  inputUsdPerMillion: env.INPUT_USD_PER_MILLION === undefined ? undefined : Number(env.INPUT_USD_PER_MILLION),
-  outputUsdPerMillion: env.OUTPUT_USD_PER_MILLION === undefined ? undefined : Number(env.OUTPUT_USD_PER_MILLION),
-});
+if (!['openai', 'demo'].includes(mode)) throw new Error('AGENT_PROVIDER must be demo or openai');
+const provider =
+  mode === 'demo'
+    ? demoProvider
+    : openAIProvider({
+        apiKey: env.OPENAI_API_KEY ?? '',
+        model: env.OPENAI_MODEL,
+        inputUsdPerMillion:
+          env.INPUT_USD_PER_MILLION === undefined ? undefined : Number(env.INPUT_USD_PER_MILLION),
+        outputUsdPerMillion:
+          env.OUTPUT_USD_PER_MILLION === undefined ? undefined : Number(env.OUTPUT_USD_PER_MILLION),
+      });
 const budgetUsd = Number(env.CONVERSATION_BUDGET_USD ?? 0.1);
-if (![budgetUsd, provider.inputUsdPerMillion, provider.outputUsdPerMillion].every(n => Number.isFinite(n) && n >= 0)) throw new Error('Invalid budget or token rate');
+if (
+  ![budgetUsd, provider.inputUsdPerMillion, provider.outputUsdPerMillion].every(
+    (n) => Number.isFinite(n) && n >= 0,
+  )
+)
+  throw new Error('Invalid budget or token rate');
 const sandboxReviewer = mode === 'demo' && !env.STRIPE_SECRET_KEY && !env.REVIEWER_TOKEN;
 if (!sandboxReviewer && !env.REVIEWER_TOKEN) throw new Error('Set REVIEWER_TOKEN for external integrations');
 const secret = () => randomBytes(32).toString('hex');
 const agentToken = env.HELPDESK_AGENT_TOKEN || secret();
 const reviewerToken = env.REVIEWER_TOKEN || secret();
 const directory = resolve(env.DATA_DIR ?? '.data');
-mkdirSync(directory,{recursive:true,mode:0o700});
-const traces = createTraceStore({file:join(directory,'traces.sqlite'),endpoint:env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT});
+mkdirSync(directory, { recursive: true, mode: 0o700 });
+const traces = createTraceStore({
+  file: join(directory, 'traces.sqlite'),
+  endpoint: env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+});
 const desk = createHelpdesk({
-  file:join(directory,'helpdesk.sqlite'),agentToken,reviewerToken,agentTicketId:env.HELPDESK_TICKET_ID,
-  stripeTestKey:env.STRIPE_SECRET_KEY,stripePaymentIntent:env.STRIPE_PAYMENT_INTENT,
-  onRefundAttempt:traces.onRefundAttempt,
-  onReview:traces.onReview,
+  file: join(directory, 'helpdesk.sqlite'),
+  agentToken,
+  reviewerToken,
+  agentTicketId: env.HELPDESK_TICKET_ID,
+  stripeTestKey: env.STRIPE_SECRET_KEY,
+  stripePaymentIntent: env.STRIPE_PAYMENT_INTENT,
+  onRefundAttempt: traces.onRefundAttempt,
+  onReview: traces.onReview,
 });
 const workerMode = env.REFUND_WORKER_MODE ?? 'embedded';
-if (!['embedded','external'].includes(workerMode)) throw new Error('Invalid REFUND_WORKER_MODE');
+if (!['embedded', 'external'].includes(workerMode)) throw new Error('Invalid REFUND_WORKER_MODE');
 const workerStop = new AbortController();
-const worker = workerMode === 'embedded' ? runRefundWorker(desk.processRefund, workerStop.signal) : Promise.resolve();
-const db = new DatabaseSync(join(directory,'conversations.sqlite'));
-db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,history TEXT NOT NULL DEFAULT '[]',spent REAL NOT NULL DEFAULT 0)");
+const worker =
+  workerMode === 'embedded' ? runRefundWorker(desk.processRefund, workerStop.signal) : Promise.resolve();
+const db = new DatabaseSync(join(directory, 'conversations.sqlite'));
+db.exec(
+  "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,history TEXT NOT NULL DEFAULT '[]',spent REAL NOT NULL DEFAULT 0)",
+);
 const ledger = {
-  get(id:string) { return Number(db.prepare('SELECT spent FROM conversations WHERE id=?').get(id)?.spent ?? 0); },
-  set(id:string, amount:number) { db.prepare('UPDATE conversations SET spent=? WHERE id=?').run(amount,id); },
+  get(id: string) {
+    return Number(db.prepare('SELECT spent FROM conversations WHERE id=?').get(id)?.spent ?? 0);
+  },
+  set(id: string, amount: number) {
+    db.prepare('UPDATE conversations SET spent=? WHERE id=?').run(amount, id);
+  },
 };
 const active = new Set<string>();
-const assets = new Map(['/index.html','/app.js','/styles.css','/mark.svg'].map(name => [
-  name,readFileSync(new URL('../public' + name,import.meta.url)),
-]));
-function json(res:ServerResponse, status:number, value:unknown) {
-  res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(value));
+const assets = new Map(
+  ['/index.html', '/app.js', '/styles.css', '/mark.svg'].map((name) => [
+    name,
+    readFileSync(new URL('../public' + name, import.meta.url)),
+  ]),
+);
+function json(res: ServerResponse, status: number, value: unknown) {
+  res
+    .writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+    .end(JSON.stringify(value));
 }
-async function input(req:IncomingMessage) {
-  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new HelpdeskError(415,'content_type','Use application/json');
-  const chunks:Buffer[] = [];
+async function input(req: IncomingMessage) {
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json')
+    throw new HelpdeskError(415, 'content_type', 'Use application/json');
+  const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of req) {
     bytes += chunk.length;
-    if (bytes > 20000) throw new HelpdeskError(413,'too_large','Message is too large');
+    if (bytes > 20000) throw new HelpdeskError(413, 'too_large', 'Message is too large');
     chunks.push(chunk);
   }
-  try {return JSON.parse(Buffer.concat(chunks).toString());}
-  catch {throw new HelpdeskError(400,'bad_json','Invalid JSON body');}
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString());
+  } catch {
+    throw new HelpdeskError(400, 'bad_json', 'Invalid JSON body');
+  }
 }
-function history(id:string):Message[] {
-  return JSON.parse(String(db.prepare('SELECT history FROM conversations WHERE id=?').get(id)?.history ?? '[]'));
+function history(id: string): Message[] {
+  return JSON.parse(
+    String(db.prepare('SELECT history FROM conversations WHERE id=?').get(id)?.history ?? '[]'),
+  );
 }
 
-const server = createServer(async (req,res) => {
+const server = createServer(async (req, res) => {
   try {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Listener unavailable');
-    const hosts = ['127.0.0.1','localhost'].map(name => name + ':' + address.port);
-    if (!hosts.includes(req.headers.host ?? '') || (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)) {
-      return json(res,403,{error:{message:'Local same-origin requests only'}});
+    const hosts = ['127.0.0.1', 'localhost'].map((name) => name + ':' + address.port);
+    if (
+      !hosts.includes(req.headers.host ?? '') ||
+      (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)
+    ) {
+      return json(res, 403, { error: { message: 'Local same-origin requests only' } });
     }
-    res.setHeader('X-Content-Type-Options','nosniff');
-    res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
     const url = new URL(req.url ?? '/', 'http://localhost');
-    if (await desk.handle(req,res)) return;
+    if (await desk.handle(req, res)) return;
     if (url.pathname === '/api/console' && req.method === 'GET') {
       const ticketId = url.searchParams.get('ticketId') ?? 'T-1001';
       const ticket = desk.getTicket(ticketId);
-      return json(res,200,{conversationId:ticketId,ticket,messages:history(ticketId),traces:traces.list(ticketId),
-        approvals:desk.listApprovals(ticketId),refundJobs:desk.refundJobs(ticketId),queue:desk.queueSummary(),budgetUsd,spentUsd:ledger.get(ticketId),provider:provider.name,
-        paymentMode:desk.paymentMode,...(sandboxReviewer && {reviewerToken})});
+      return json(res, 200, {
+        conversationId: ticketId,
+        ticket,
+        messages: history(ticketId),
+        traces: traces.list(ticketId),
+        approvals: desk.listApprovals(ticketId),
+        refundJobs: desk.refundJobs(ticketId),
+        queue: desk.queueSummary(),
+        budgetUsd,
+        spentUsd: ledger.get(ticketId),
+        provider: provider.name,
+        paymentMode: desk.paymentMode,
+        ...(sandboxReviewer && { reviewerToken }),
+      });
     }
     if (url.pathname === '/api/run' && req.method === 'POST') {
       const body = await input(req);
-      if (!body || typeof body !== 'object' || Object.keys(body).some(k => !['ticketId','message'].includes(k)) ||
-        typeof body.ticketId !== 'string' || typeof body.message !== 'string' || !body.message.trim() || body.message.length > 4000) {
-        throw new HelpdeskError(400,'invalid_input','Supply ticketId and a message of 1–4000 characters');
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Object.keys(body).some((k) => !['ticketId', 'message'].includes(k)) ||
+        typeof body.ticketId !== 'string' ||
+        typeof body.message !== 'string' ||
+        !body.message.trim() ||
+        body.message.length > 4000
+      ) {
+        throw new HelpdeskError(400, 'invalid_input', 'Supply ticketId and a message of 1–4000 characters');
       }
-      const {ticketId,message} = body;
+      const { ticketId, message } = body;
       desk.getTicket(ticketId);
-      if (active.has(ticketId)) return json(res,409,{error:{message:'A turn is already running for this ticket'}});
+      if (active.has(ticketId))
+        return json(res, 409, { error: { message: 'A turn is already running for this ticket' } });
       active.add(ticketId);
-      let client:Awaited<ReturnType<typeof createMcpClient>> | undefined;
+      let client: Awaited<ReturnType<typeof createMcpClient>> | undefined;
       try {
         db.prepare('INSERT OR IGNORE INTO conversations(id) VALUES(?)').run(ticketId);
-        const trace = traces.begin({conversationId:ticketId,ticketId,name:'Agent turn'});
+        const trace = traces.begin({ conversationId: ticketId, ticketId, name: 'Agent turn' });
         try {
           const started = Date.now();
-          client = await createMcpClient({env:{HELPDESK_BASE_URL:'http://127.0.0.1:' + address.port,HELPDESK_AGENT_TOKEN:desk.tokenForTicket(ticketId),HELPDESK_TICKET_ID:ticketId}});
-          trace.onEvent({name:'mcp.initialize',startTime:started,endTime:Date.now(),attributes:{}});
-          const result = await runAgent({conversationId:ticketId,message,history:history(ticketId),toolClient:client,
-            provider,budgetUsd,ledger,onEvent:trace.onEvent});
-          db.prepare('UPDATE conversations SET history=? WHERE id=?').run(JSON.stringify(result.history),ticketId);
-          trace.end({status:result.status});
-          return json(res,200,{reply:result.reply,status:result.status,traceId:trace.traceId});
-        } catch (error) { trace.end({status:'failed'}); throw error; }
-      } finally { client?.close(); active.delete(ticketId); }
+          client = await createMcpClient({
+            env: {
+              HELPDESK_BASE_URL: 'http://127.0.0.1:' + address.port,
+              HELPDESK_AGENT_TOKEN: desk.tokenForTicket(ticketId),
+              HELPDESK_TICKET_ID: ticketId,
+            },
+          });
+          trace.onEvent({ name: 'mcp.initialize', startTime: started, endTime: Date.now(), attributes: {} });
+          const result = await runAgent({
+            conversationId: ticketId,
+            message,
+            history: history(ticketId),
+            toolClient: client,
+            provider,
+            budgetUsd,
+            ledger,
+            onEvent: trace.onEvent,
+          });
+          db.prepare('UPDATE conversations SET history=? WHERE id=?').run(
+            JSON.stringify(result.history),
+            ticketId,
+          );
+          trace.end({ status: result.status });
+          return json(res, 200, { reply: result.reply, status: result.status, traceId: trace.traceId });
+        } catch (error) {
+          trace.end({ status: 'failed' });
+          throw error;
+        }
+      } finally {
+        client?.close();
+        active.delete(ticketId);
+      }
     }
     const path = url.pathname === '/' ? '/index.html' : url.pathname;
     const asset = assets.get(path);
     if (req.method === 'GET' && asset) {
-      const mime = path.endsWith('.html') ? 'text/html' : path.endsWith('.css') ? 'text/css' : path.endsWith('.js') ? 'text/javascript' : 'image/svg+xml';
-      res.writeHead(200,{'Content-Type':mime,'Cache-Control':'no-cache'}).end(asset);
+      const mime = path.endsWith('.html')
+        ? 'text/html'
+        : path.endsWith('.css')
+          ? 'text/css'
+          : path.endsWith('.js')
+            ? 'text/javascript'
+            : 'image/svg+xml';
+      res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache' }).end(asset);
       return;
     }
-    json(res,404,{error:{message:'Route not found'}});
+    json(res, 404, { error: { message: 'Route not found' } });
   } catch (error) {
     const known = error instanceof HelpdeskError;
-    json(res,known ? error.status : 500,{error:{message:known ? error.message : 'Request failed. See the local trace for this turn.'}});
+    json(res, known ? error.status : 500, {
+      error: { message: known ? error.message : 'Request failed. See the local trace for this turn.' },
+    });
   }
 });
-server.listen(port,'127.0.0.1',() => {
+server.listen(port, '127.0.0.1', () => {
   const address = server.address();
-  if (address && typeof address === 'object') console.log('Counterdesk ready at http://127.0.0.1:' + address.port);
+  if (address && typeof address === 'object')
+    console.log('Counterdesk ready at http://127.0.0.1:' + address.port);
 });
 function stop() {
   workerStop.abort();
   server.close(async () => {
     await worker;
-    try { await traces.close(); } finally { desk.close(); db.close(); }
+    try {
+      await traces.close();
+    } finally {
+      desk.close();
+      db.close();
+    }
   });
 }
-process.once('SIGTERM',stop);
-process.once('SIGINT',stop);
+process.once('SIGTERM', stop);
+process.once('SIGINT', stop);

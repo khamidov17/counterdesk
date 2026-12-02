@@ -42,8 +42,7 @@ export function createRefundQueue(db: DatabaseSync) {
     attempts=attempts+1,window_attempts=window_attempts+1
     WHERE approval_id=? AND state IN ('ready','leased') AND due_at<=? AND window_attempts<?
     RETURNING window_attempts`);
-  const exhausted =
-    db.prepare(`UPDATE refund_jobs SET state='attention',lease=NULL,last_error='lease_expired'
+  const exhausted = db.prepare(`UPDATE refund_jobs SET state='attention',lease=NULL,last_error='lease_expired'
     WHERE approval_id=? AND state='leased' AND due_at<=? AND window_attempts>=?`);
   const owns = db.prepare(
     "SELECT 1 FROM refund_jobs WHERE approval_id=? AND state='leased' AND lease=? AND due_at>?",

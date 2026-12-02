@@ -75,7 +75,12 @@ test('a stale Stripe refund is found across pages after restart and settled once
   t.mock.method(Date, 'now', () => now);
   const dir = mkdtempSync(join(tmpdir(), 'desk-stripe-reconcile-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const options = { ...settings, file: join(dir, 'helpdesk.db'), stripeTestKey: 'sk_test_mock', stripePaymentIntent: 'pi_demo' };
+  const options = {
+    ...settings,
+    file: join(dir, 'helpdesk.db'),
+    stripeTestKey: 'sk_test_mock',
+    stripePaymentIntent: 'pi_demo',
+  };
   let desk = createHelpdesk(options);
   const approval = await desk.execute('request_refund', request, scope);
   const calls = [];
@@ -84,12 +89,23 @@ test('a stale Stripe refund is found across pages after restart and settled once
     calls.push([init.method, pathname, searchParams.get('starting_after')]);
     if (init.method === 'POST') throw Error('Response lost after refund creation');
     assert.equal(init.headers['Idempotency-Key'], undefined);
-    const receipt = { id: 're_exact', payment_intent: 'pi_demo', metadata: { approval_id: approval.id }, amount: 1200, currency: 'usd', status: 'pending' };
+    const receipt = {
+      id: 're_exact',
+      payment_intent: 'pi_demo',
+      metadata: { approval_id: approval.id },
+      amount: 1200,
+      currency: 'usd',
+      status: 'pending',
+    };
     if (pathname === '/v1/refunds/re_exact') return Response.json({ ...receipt, status: 'succeeded' });
     assert.equal(searchParams.get('payment_intent'), 'pi_demo');
     assert.equal(searchParams.get('limit'), '100');
     const cursor = searchParams.get('starting_after');
-    if (!cursor) return Response.json({ has_more: true, data: [{ ...receipt, id: 're_other', metadata: { approval_id: 'unrelated' } }] });
+    if (!cursor)
+      return Response.json({
+        has_more: true,
+        data: [{ ...receipt, id: 're_other', metadata: { approval_id: 'unrelated' } }],
+      });
     assert.equal(cursor, 're_other');
     return Response.json({ has_more: false, data: [receipt] });
   });
@@ -120,7 +136,14 @@ test('unmatched, conflicting and incomplete Stripe history keeps the stale refun
   const desk = createHelpdesk({ ...settings, stripeTestKey: 'sk_test_mock', stripePaymentIntent: 'pi_demo' });
   t.after(() => desk.close());
   const approval = await desk.execute('request_refund', request, scope);
-  const exact = { id: 're_exact', payment_intent: 'pi_demo', metadata: { approval_id: approval.id }, amount: 1200, currency: 'usd', status: 'succeeded' };
+  const exact = {
+    id: 're_exact',
+    payment_intent: 'pi_demo',
+    metadata: { approval_id: approval.id },
+    amount: 1200,
+    currency: 'usd',
+    status: 'succeeded',
+  };
   let creates = 0;
   let pages = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
@@ -133,12 +156,27 @@ test('unmatched, conflicting and incomplete Stripe history keeps the stale refun
   await assert.rejects(desk.decide(approval.id, 'approve'), { code: 'provider_unavailable' });
   now += 23 * 3600_000;
   for (const [expected, responsePages] of [
-    ['reconciliation_required', [{ data: [{ ...exact, metadata: { approval_id: 'another-approval' } }], has_more: false }]],
+    [
+      'reconciliation_required',
+      [{ data: [{ ...exact, metadata: { approval_id: 'another-approval' } }], has_more: false }],
+    ],
     ['provider_error', [{ data: [{ ...exact, payment_intent: 'pi_other' }], has_more: false }]],
     ['provider_error', [{ data: [{ ...exact, amount: 100 }], has_more: false }]],
     ['provider_error', [{ data: [{ ...exact, currency: 'eur' }], has_more: false }]],
-    ['reconciliation_required', [{ data: [exact], has_more: true }, { data: [{ ...exact, id: 're_duplicate' }], has_more: false }]],
-    ['provider_error', [{ data: [exact], has_more: true }, { data: [], has_more: true }]],
+    [
+      'reconciliation_required',
+      [
+        { data: [exact], has_more: true },
+        { data: [{ ...exact, id: 're_duplicate' }], has_more: false },
+      ],
+    ],
+    [
+      'provider_error',
+      [
+        { data: [exact], has_more: true },
+        { data: [], has_more: true },
+      ],
+    ],
   ]) {
     pages = responsePages;
     await assert.rejects(desk.decide(approval.id, 'approve'), { code: expected });
@@ -146,7 +184,9 @@ test('unmatched, conflicting and incomplete Stripe history keeps the stale refun
     assert.equal(desk.listApprovals()[0].status, 'processing');
     assert.equal(desk.listApprovals()[0].providerId, undefined);
     assert.equal((await desk.execute('lookup_order', { orderId: request.orderId }, scope)).refundedCents, 0);
-    await assert.rejects(desk.execute('request_refund', { ...request, amountCents: 4900 }, scope), { code: 'insufficient_balance' });
+    await assert.rejects(desk.execute('request_refund', { ...request, amountCents: 4900 }, scope), {
+      code: 'insufficient_balance',
+    });
   }
   assert.equal(creates, 1);
   assert.equal(desk.getTicket(scope.ticketId).notes.length, 0);

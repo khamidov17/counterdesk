@@ -83,8 +83,7 @@ export async function withRefundFixture(
     child.on('message', (message) => messages.add(message));
     async function reached(stage) {
       await until(() => {
-        if (child.exitCode !== null || child.signalCode)
-          throw new Error('Worker exited before ' + stage);
+        if (child.exitCode !== null || child.signalCode) throw new Error('Worker exited before ' + stage);
         return messages.has(stage);
       });
     }
@@ -102,8 +101,7 @@ export async function withRefundFixture(
   }
   const scope = { ticketId: 'T-1001' };
   async function propose(reason) {
-    return (await desk.execute('request_refund', { orderId: 'O-1001', amountCents: 1, reason }, scope))
-      .id;
+    return (await desk.execute('request_refund', { orderId: 'O-1001', amountCents: 1, reason }, scope)).id;
   }
   async function approve(id, decision = 'approve') {
     const res = await fetch(base + '/api/approvals/' + id, {
@@ -137,10 +135,7 @@ export async function withRefundFixture(
       assert.equal(item.providerId, 'sim_' + item.id);
       assert.equal(notes.filter((note) => note.includes(item.providerId)).length, 1);
     }
-    assert.equal(
-      db.prepare("SELECT count(*) AS n FROM refund_jobs WHERE state='done'").get().n,
-      ids.length,
-    );
+    assert.equal(db.prepare("SELECT count(*) AS n FROM refund_jobs WHERE state='done'").get().n, ids.length);
     return rows;
   }
   try {

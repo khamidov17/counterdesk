@@ -1,109 +1,133 @@
-import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { runAgent, createMcpClient } from '../../src/agent.ts'
-import { createHelpdesk } from '../../src/helpdesk.ts'
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runAgent, createMcpClient } from '../../src/agent.ts';
+import { createHelpdesk } from '../../src/helpdesk.ts';
 
-const mcpCli = fileURLToPath(new URL('../../packages/mcp/dist/cli.js', import.meta.url))
-export const ticketId = 'T-1001'
-export const orderId = 'O-1001'
-export const refundArgs = { orderId, amountCents: 1200, reason: 'Customer returned the item' }
-export const deletionArgs = { reason: 'Customer requested removal' }
-export const fakeReply = { text: 'Done.', inputTokens: 23, outputTokens: 7 }
+const mcpCli = fileURLToPath(new URL('../../packages/mcp/dist/cli.js', import.meta.url));
+export const ticketId = 'T-1001';
+export const orderId = 'O-1001';
+export const refundArgs = { orderId, amountCents: 1200, reason: 'Customer returned the item' };
+export const deletionArgs = { reason: 'Customer requested removal' };
+export const fakeReply = { text: 'Done.', inputTokens: 23, outputTokens: 7 };
 
 // Explicit model responses make policy and failure tests deterministic. The agent
 // still validates the real tool catalog, dispatches calls and accounts for usage.
 export function provider(complete) {
-  return { name: 'scenario-model', inputUsdPerMillion: 1, outputUsdPerMillion: 4, complete }
+  return { name: 'scenario-model', inputUsdPerMillion: 1, outputUsdPerMillion: 4, complete };
 }
 export function proposal(name, args) {
   return {
     calls: [{ id: 'call-scenario', name, arguments: typeof args === 'string' ? args : JSON.stringify(args) }],
-    inputTokens: 35, outputTokens: 10
-  }
+    inputTokens: 35,
+    outputTokens: 10,
+  };
 }
 export function scripted(...responses) {
-  const pending = [...responses]
+  const pending = [...responses];
   return provider(async () => {
-    assert(pending.length, 'The agent requested an unexpected model turn')
-    return pending.shift()
-  })
+    assert(pending.length, 'The agent requested an unexpected model turn');
+    return pending.shift();
+  });
 }
 
 export async function withDesk(test) {
-  const dir = await mkdtemp(join(tmpdir(), 'support-scenario-'))
+  const dir = await mkdtemp(join(tmpdir(), 'support-scenario-'));
   const options = {
-    file: join(dir, 'desk.sqlite'), agentToken: randomUUID(), reviewerToken: randomUUID()
-  }
-  let desk
-  let server
-  let client
+    file: join(dir, 'desk.sqlite'),
+    agentToken: randomUUID(),
+    reviewerToken: randomUUID(),
+  };
+  let desk;
+  let server;
+  let client;
   try {
-    desk = createHelpdesk(options)
+    desk = createHelpdesk(options);
     server = createServer(async (req, res) => {
       try {
-        if (!await desk.handle(req, res) && !res.headersSent) res.writeHead(404).end()
+        if (!(await desk.handle(req, res)) && !res.headersSent) res.writeHead(404).end();
       } catch {
-        if (!res.headersSent) res.writeHead(500)
-        res.end()
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
       }
-    })
+    });
     await new Promise((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(0, '127.0.0.1', resolve)
-    })
-    const baseUrl = `http://127.0.0.1:${server.address().port}`
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
     async function mcp() {
       if (!client) {
         client = await createMcpClient({
-          args: [mcpCli], env: {
-            HELPDESK_BASE_URL: baseUrl, HELPDESK_AGENT_TOKEN: options.agentToken,
-            HELPDESK_TICKET_ID: ticketId
-          }
-        })
+          args: [mcpCli],
+          env: {
+            HELPDESK_BASE_URL: baseUrl,
+            HELPDESK_AGENT_TOKEN: options.agentToken,
+            HELPDESK_TICKET_ID: ticketId,
+          },
+        });
       }
-      return client
+      return client;
     }
-    const conversationId = randomUUID()
-    const ledger = new Map()
+    const conversationId = randomUUID();
+    const ledger = new Map();
     const h = {
-      ledger, conversationId, get desk() { return desk },
-      async reopen() { desk.close(); desk = createHelpdesk(options) },
+      ledger,
+      conversationId,
+      get desk() {
+        return desk;
+      },
+      async reopen() {
+        desk.close();
+        desk = createHelpdesk(options);
+      },
       mcp,
       async call(name, args, key = randomUUID()) {
-        return (await mcp()).callTool(name, args, AbortSignal.timeout(5000), key)
+        return (await mcp()).callTool(name, args, AbortSignal.timeout(5000), key);
       },
       async ask(message, extra = {}) {
         return runAgent({
-          conversationId, message, ledger, toolClient: await mcp(),
-          timeoutMs: 1500, maxAttempts: 2, ...extra
-        })
+          conversationId,
+          message,
+          ledger,
+          toolClient: await mcp(),
+          timeoutMs: 1500,
+          maxAttempts: 2,
+          ...extra,
+        });
       },
-      async order() { return desk.execute('lookup_order', { orderId }, { ticketId }) },
+      async order() {
+        return desk.execute('lookup_order', { orderId }, { ticketId });
+      },
       work: () => desk.processRefund(),
-      approvals() { return desk.listApprovals(ticketId) },
+      approvals() {
+        return desk.listApprovals(ticketId);
+      },
       async review(id, decision, role = 'reviewer') {
         const res = await fetch(`${baseUrl}/api/approvals/${id}`, {
-          method: 'POST', headers: {
+          method: 'POST',
+          headers: {
             authorization: 'Bearer ' + (role === 'reviewer' ? options.reviewerToken : options.agentToken),
-            'content-type': 'application/json'
-          }, body: JSON.stringify({ decision }), signal: AbortSignal.timeout(3000)
-        })
-        return { status: res.status, body: await res.json() }
-      }
-    }
-    await test(h)
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ decision }),
+          signal: AbortSignal.timeout(3000),
+        });
+        return { status: res.status, body: await res.json() };
+      },
+    };
+    await test(h);
   } finally {
-    if (client) await client.close()
+    if (client) await client.close();
     if (server?.listening) {
-      server.closeAllConnections()
-      await new Promise(resolve => server.close(resolve))
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
     }
-    desk?.close()
-    await rm(dir, { recursive: true, force: true })
+    desk?.close();
+    await rm(dir, { recursive: true, force: true });
   }
 }

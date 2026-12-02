@@ -21,17 +21,17 @@ export interface ToolCall {
 }
 
 export type Message =
-  | { role: "system" | "user"; content: string }
+  | { role: 'system' | 'user'; content: string }
   | {
-      role: "assistant";
+      role: 'assistant';
       content: string | null;
       tool_calls?: {
         id: string;
-        type: "function";
+        type: 'function';
         function: { name: string; arguments: string };
       }[];
     }
-  | { role: "tool"; tool_call_id: string; content: string };
+  | { role: 'tool'; tool_call_id: string; content: string };
 
 export interface ModelRequest {
   messages: Message[];
@@ -44,9 +44,7 @@ export interface Provider {
   name: string;
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
-  complete(
-    request: ModelRequest,
-  ): Promise<{
+  complete(request: ModelRequest): Promise<{
     text?: string;
     calls?: ToolCall[];
     incomplete?: boolean;
@@ -60,7 +58,7 @@ export class RetryableError extends Error {
   unbilled: boolean;
   constructor(message: string, unbilled = false) {
     super(message);
-    this.name = "RetryableError";
+    this.name = 'RetryableError';
     this.unbilled = unbilled;
   }
 }

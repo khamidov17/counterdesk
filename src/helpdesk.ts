@@ -116,9 +116,12 @@ function stripeRefundId(value: unknown): value is string {
 
 function stripeReceipt(receipt: Record<string, unknown>, request: RefundRequest): RefundReceipt {
   if (
-    !stripeRefundId(receipt.id) || receipt.amount !== request.amountCents ||
-    receipt.currency !== 'usd' || receipt.payment_intent !== request.paymentIntent ||
-    !isRecord(receipt.metadata) || receipt.metadata.approval_id !== request.approvalId ||
+    !stripeRefundId(receipt.id) ||
+    receipt.amount !== request.amountCents ||
+    receipt.currency !== 'usd' ||
+    receipt.payment_intent !== request.paymentIntent ||
+    !isRecord(receipt.metadata) ||
+    receipt.metadata.approval_id !== request.approvalId ||
     (request.providerId && receipt.id !== request.providerId)
   ) {
     return fail(502, 'provider_error', 'Unexpected Stripe refund details.');
@@ -153,7 +156,11 @@ export function stripeTestGateway(key: string): RefundGateway {
     }
     if (!response.ok) {
       await response.body?.cancel();
-      return fail(502, 'provider_error', 'Stripe could not confirm the refund. Check the Stripe test dashboard.');
+      return fail(
+        502,
+        'provider_error',
+        'Stripe could not confirm the refund. Check the Stripe test dashboard.',
+      );
     }
     const data: unknown = await response.json().catch(() => null);
     if (!isRecord(data)) return fail(502, 'provider_error', 'Unexpected Stripe response.');
@@ -188,7 +195,8 @@ export function stripeTestGateway(key: string): RefundGateway {
       for (const refund of page.data) {
         if (!isRecord(refund)) return fail(502, 'provider_error', 'Unexpected Stripe refund.');
         if (!isRecord(refund.metadata) || refund.metadata.approval_id !== request.approvalId) continue;
-        if (match) return fail(409, 'reconciliation_required', 'Multiple Stripe refunds reference this approval.');
+        if (match)
+          return fail(409, 'reconciliation_required', 'Multiple Stripe refunds reference this approval.');
         match = stripeReceipt(refund, request);
       }
       if (!page.has_more) break;
@@ -199,7 +207,12 @@ export function stripeTestGateway(key: string): RefundGateway {
       cursors.add(cursor);
       query.set('starting_after', cursor);
     }
-    if (!match) return fail(409, 'reconciliation_required', 'No matching refund found. Check the Stripe test dashboard.');
+    if (!match)
+      return fail(
+        409,
+        'reconciliation_required',
+        'No matching refund found. Check the Stripe test dashboard.',
+      );
     return match;
   };
   return gateway;
@@ -299,9 +312,12 @@ export function createHelpdesk(options: Options) {
   }
   // The demo's receipt is a pure function of the approval ID. Reconstructing it
   // after a long outage has no external side effect.
-  const demoReceipt = async (r: RefundRequest): Promise<RefundReceipt> =>
-    ({ id: 'demo_' + r.approvalId, status: 'succeeded' });
-  const gateway = options.refundGateway ??
+  const demoReceipt = async (r: RefundRequest): Promise<RefundReceipt> => ({
+    id: 'demo_' + r.approvalId,
+    status: 'succeeded',
+  });
+  const gateway =
+    options.refundGateway ??
     (stripe ? stripeTestGateway(stripe) : Object.assign(demoReceipt, { reconcile: demoReceipt }));
   const paymentMode = stripe ? 'stripe-test' : options.refundGateway ? 'custom' : 'demo';
   if (options.file !== ':memory:') mkdirSync(dirname(options.file), { recursive: true });
@@ -499,9 +515,11 @@ export function createHelpdesk(options: Options) {
 
   async function dispatchRefund(a: Approval) {
     // Once the provider may forget a write, recovery must use reads exclusively.
-    const stale = !a.providerId && (!Number.isFinite(a.startedAt) || Date.now() - a.startedAt! >= 23 * 3600_000);
+    const stale =
+      !a.providerId && (!Number.isFinite(a.startedAt) || Date.now() - a.startedAt! >= 23 * 3600_000);
     const send = stale ? gateway.reconcile : gateway;
-    if (!send) return fail(409, 'reconciliation_required', 'Inspect the payment ledger before further action.');
+    if (!send)
+      return fail(409, 'reconciliation_required', 'Inspect the payment ledger before further action.');
     return send({
       approvalId: a.id,
       amountCents: a.amountCents!,
@@ -544,7 +562,9 @@ export function createHelpdesk(options: Options) {
       const now = Date.now();
       if (now >= nextTraceWarningAt) {
         nextTraceWarningAt = now + 60_000;
-        process.emitWarning('Could not record refund worker telemetry.', { code: 'REFUND_TRACE_UNAVAILABLE' });
+        process.emitWarning('Could not record refund worker telemetry.', {
+          code: 'REFUND_TRACE_UNAVAILABLE',
+        });
       }
     }
   }
@@ -562,13 +582,19 @@ export function createHelpdesk(options: Options) {
         approval.startedAt = Date.now();
         save(approval);
       }
-      return {lease, approval, startedAt};
+      return { lease, approval, startedAt };
     });
     if (!work) return false;
-    const {lease, approval, startedAt} = work;
-    const trace = observeRefund(() => options.onRefundAttempt?.({
-      ticketId:approval.ticketId, approvalId:id, attempt:lease.attempt, startedAt, leaseExpiresAt:startedAt + leaseMs,
-    }));
+    const { lease, approval, startedAt } = work;
+    const trace = observeRefund(() =>
+      options.onRefundAttempt?.({
+        ticketId: approval.ticketId,
+        approvalId: id,
+        attempt: lease.attempt,
+        startedAt,
+        leaseExpiresAt: startedAt + leaseMs,
+      }),
+    );
     let providerEndedAt: number | undefined;
     let providerStatus: RefundOutcome['providerStatus'] = 'unconfirmed';
     let status: RefundOutcome['status'] = 'failed';
@@ -580,7 +606,7 @@ export function createHelpdesk(options: Options) {
     try {
       const receipt = await dispatchRefund(approval);
       providerEndedAt = Date.now();
-      if (['pending','failed','succeeded'].includes(receipt.status)) providerStatus = receipt.status;
+      if (['pending', 'failed', 'succeeded'].includes(receipt.status)) providerStatus = receipt.status;
       status = tx(() => {
         if (!jobs.owns(lease.id, lease.token)) return 'fenced';
         const settled = settleReceipt(getApproval(lease.id), receipt);
@@ -591,17 +617,26 @@ export function createHelpdesk(options: Options) {
     } catch (error) {
       providerEndedAt ??= Date.now();
       const code = error instanceof HelpdeskError ? error.code : 'provider_unavailable';
-      errorCode = ['provider_error','provider_unavailable','reconciliation_required'].includes(code) ? code : 'refund_error';
-      status = tx(() => jobs.owns(lease.id, lease.token)
-        ? retry(code, code === 'reconciliation_required') : 'fenced');
+      errorCode = ['provider_error', 'provider_unavailable', 'reconciliation_required'].includes(code)
+        ? code
+        : 'refund_error';
+      status = tx(() =>
+        jobs.owns(lease.id, lease.token) ? retry(code, code === 'reconciliation_required') : 'fenced',
+      );
       if (propagate) throw error;
     } finally {
-      observeRefund(() => trace?.({status, providerStatus, providerEndedAt:providerEndedAt ?? Date.now(), errorCode}));
+      observeRefund(() =>
+        trace?.({ status, providerStatus, providerEndedAt: providerEndedAt ?? Date.now(), errorCode }),
+      );
     }
     return true;
   }
 
-  async function decide(id: string, decision: ReviewDecision, { deferRefund = false } = {}): Promise<Approval> {
+  async function decide(
+    id: string,
+    decision: ReviewDecision,
+    { deferRefund = false } = {},
+  ): Promise<Approval> {
     const before = getApproval(id);
     const startedAt = Date.now();
     let errorCode: string | undefined;
@@ -687,5 +722,17 @@ export function createHelpdesk(options: Options) {
     return true;
   }
 
-  return { execute, decide, processRefund, refundJobs: jobs.overview, queueSummary: jobs.summary, handle, tokenForTicket, getTicket, listApprovals, close: () => db.close(), paymentMode };
+  return {
+    execute,
+    decide,
+    processRefund,
+    refundJobs: jobs.overview,
+    queueSummary: jobs.summary,
+    handle,
+    tokenForTicket,
+    getTicket,
+    listApprovals,
+    close: () => db.close(),
+    paymentMode,
+  };
 }
