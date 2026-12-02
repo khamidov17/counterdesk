@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "module":"NodeNext", "target":"ES2024", "strict":true, "noEmit":true,
+    "allowImportingTsExtensions":true, "erasableSyntaxOnly":true, "skipLibCheck":true
+  },
+  "include":["src/**/*.ts","packages/mcp/src/**/*.ts"]
+}

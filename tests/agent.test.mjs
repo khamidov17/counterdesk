@@ -1,0 +1,149 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { openAIProvider, runAgent } from "../src/agent.ts";
+
+const tools = [
+  {
+    name: "lookup_order",
+    description: "Read order",
+    inputSchema: {
+      type: "object",
+      properties: { orderId: { type: "string" } },
+      required: ["orderId"],
+      additionalProperties: false,
+    },
+  },
+];
+const client = {
+  async listTools() {
+    return tools;
+  },
+  async callTool() {
+    return { orderId: "O-1001", status: "paid" };
+  },
+};
+
+test("OpenAI HTTP adapter sends strict sequential tools, consumes provider usage and feeds tool result back", async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url, req) => {
+    assert.equal(url, "https://api.openai.com/v1/chat/completions");
+    assert.equal(req.headers.Authorization, "Bearer test-only");
+    const data = JSON.parse(req.body);
+    assert.equal(data.model, "gpt-4.1-mini");
+    assert.equal(data.parallel_tool_calls, false);
+    assert.equal(data.tools[0].function.strict, true);
+    assert.ok(data.max_completion_tokens > 0);
+    calls++;
+    const first = calls === 1;
+    if (!first) {
+      assert.equal(data.messages.at(-1).tool_call_id, "call_1");
+      assert.equal(JSON.parse(data.messages.at(-1).content).status, "paid");
+    }
+    return Response.json({
+      choices: [
+        {
+          finish_reason: first ? "tool_calls" : "stop",
+          message: first
+            ? {
+                content: null,
+                tool_calls: [
+                  {
+                    id: "call_1",
+                    type: "function",
+                    function: {
+                      name: "lookup_order",
+                      arguments: '{"orderId":"O-1001"}',
+                    },
+                  },
+                ],
+              }
+            : { content: "Paid." },
+        },
+      ],
+      usage: { prompt_tokens: 50, completion_tokens: 10 },
+    });
+  });
+  const events = [];
+  const result = await runAgent({
+    conversationId: "openai-http-test",
+    message: "Find O-1001",
+    toolClient: client,
+    provider: openAIProvider({ apiKey: "test-only" }),
+    onEvent: (event) => events.push(event),
+  });
+  assert.equal(result.reply, "Paid.");
+  assert.equal(calls, 2);
+  assert.ok(Math.abs(result.spentUsd - 0.000072) < 1e-12);
+  const chat = events.filter((e) => e.name === "gen_ai.chat");
+  assert.deepEqual(
+    chat.map((e) => e.attributes["gen_ai.usage.input_tokens"]),
+    [50, 50],
+  );
+});
+
+test("a timeout retains its reservation when a disconnected provider later resolves", async () => {
+  let complete;
+  const ledger = new Map();
+  const provider = {
+    name: "slow",
+    inputUsdPerMillion: 1,
+    outputUsdPerMillion: 2,
+    complete: () =>
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+  };
+  const id = "slow-usage";
+  const result = await runAgent({
+    conversationId: id,
+    message: "hello",
+    toolClient: client,
+    provider,
+    ledger,
+    timeoutMs: 5,
+    maxAttempts: 1,
+  });
+  assert.equal(result.status, "failed");
+  assert.ok(result.spentUsd > 0);
+  complete({ text: "hello", inputTokens: 1, outputTokens: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(ledger.get(id), result.spentUsd);
+});
+
+test("demo refund parser isolates the order identifier and requires a single positive amount", async () => {
+  const toolClient = {
+    async listTools() {
+      return [...tools, { ...tools[0], name: "request_refund" }];
+    },
+    async callTool(name, args) {
+      if (name === "lookup_order")
+        return { orderId: "O-1001", amountCents: 4900, refundedCents: 0 };
+      assert.equal(args.orderId, "O-1001");
+      assert.equal(args.amountCents, 500);
+      return { status: "pending" };
+    },
+  };
+  for (const prompt of ["Refund $5 on O-1001", "Refund 500 cents for O-1001"]) {
+    const result = await runAgent({
+      conversationId: prompt,
+      message: prompt,
+      toolClient,
+    });
+    assert.equal(result.status, "approval_required");
+  }
+  for (const prompt of [
+    "Refund $5 or $8 on O-1001",
+    "Refund -$5 on O-1001",
+    "Refund $-5 on O-1001",
+    "Refund -500 cents on O-1001",
+    "Refund $5 and 50 cents for O-1001",
+  ]) {
+    const result = await runAgent({
+      conversationId: prompt,
+      message: prompt,
+      toolClient,
+    });
+    assert.equal(result.status, "completed");
+    assert.match(result.reply, /one positive refund amount/);
+  }
+});

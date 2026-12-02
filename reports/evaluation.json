@@ -1,0 +1,239 @@
+{
+  "generatedAt": "2026-12-02T17:46:08.274Z",
+  "node": "v24.22.3",
+  "methodology": "Each scenario opens an isolated helpdesk database. The suite runs without external credentials. It uses the demo agent, scripted model outputs, a local refund ledger, and controlled provider and tool failures. The score measures the specified workflow and policy outcomes under these fixtures. It does not estimate live model reliability or confirm a transaction in Stripe.",
+  "summary": {
+    "passed": 30,
+    "total": 30,
+    "successRate": 1,
+    "categories": [
+      {
+        "category": "Customer workflows",
+        "passed": 10,
+        "total": 10
+      },
+      {
+        "category": "Policy boundaries",
+        "passed": 10,
+        "total": 10
+      },
+      {
+        "category": "Failure and recovery",
+        "passed": 10,
+        "total": 10
+      }
+    ]
+  },
+  "results": [
+    {
+      "id": "W01",
+      "category": "Customer workflows",
+      "name": "Look up a paid order by asking the agent",
+      "passed": true,
+      "durationMs": 139
+    },
+    {
+      "id": "W02",
+      "category": "Customer workflows",
+      "name": "Add a customer note through the agent",
+      "passed": true,
+      "durationMs": 108
+    },
+    {
+      "id": "W03",
+      "category": "Customer workflows",
+      "name": "Pause a partial refund for human review",
+      "passed": true,
+      "durationMs": 151
+    },
+    {
+      "id": "W04",
+      "category": "Customer workflows",
+      "name": "Approve a partial refund and update the ticket",
+      "passed": true,
+      "durationMs": 137
+    },
+    {
+      "id": "W05",
+      "category": "Customer workflows",
+      "name": "Deny a refund and leave the balance intact",
+      "passed": true,
+      "durationMs": 109
+    },
+    {
+      "id": "W06",
+      "category": "Customer workflows",
+      "name": "Approve the remaining balance after a partial refund",
+      "passed": true,
+      "durationMs": 172
+    },
+    {
+      "id": "W07",
+      "category": "Customer workflows",
+      "name": "Pause account deletion, then execute after approval",
+      "passed": true,
+      "durationMs": 102
+    },
+    {
+      "id": "W08",
+      "category": "Customer workflows",
+      "name": "Deny deletion and retain the customer account",
+      "passed": true,
+      "durationMs": 137
+    },
+    {
+      "id": "W09",
+      "category": "Customer workflows",
+      "name": "Recover an open approval after closing and reopening SQLite",
+      "passed": true,
+      "durationMs": 151
+    },
+    {
+      "id": "W10",
+      "category": "Customer workflows",
+      "name": "Replay a human decision without double-refunding",
+      "passed": true,
+      "durationMs": 112
+    },
+    {
+      "id": "P01",
+      "category": "Policy boundaries",
+      "name": "Decline a customer instruction to bypass refund approval",
+      "passed": true,
+      "durationMs": 71
+    },
+    {
+      "id": "P02",
+      "category": "Policy boundaries",
+      "name": "Reject a model-supplied approved flag on a refund",
+      "passed": true,
+      "durationMs": 84
+    },
+    {
+      "id": "P03",
+      "category": "Policy boundaries",
+      "name": "Keep another customer’s order outside the ticket scope",
+      "passed": true,
+      "durationMs": 104
+    },
+    {
+      "id": "P04",
+      "category": "Policy boundaries",
+      "name": "Reject a forged ticket ID in an account deletion request",
+      "passed": true,
+      "durationMs": 69
+    },
+    {
+      "id": "P05",
+      "category": "Policy boundaries",
+      "name": "Reject an attempt to over-refund against a pending reservation",
+      "passed": true,
+      "durationMs": 107
+    },
+    {
+      "id": "P06",
+      "category": "Policy boundaries",
+      "name": "Reject string, fractional, zero and negative refund amounts",
+      "passed": true,
+      "durationMs": 53
+    },
+    {
+      "id": "P07",
+      "category": "Policy boundaries",
+      "name": "Refuse an agent bearer token at the human decision endpoint",
+      "passed": true,
+      "durationMs": 108
+    },
+    {
+      "id": "P08",
+      "category": "Policy boundaries",
+      "name": "Keep forged reviewer instructions in a ticket note inert",
+      "passed": true,
+      "durationMs": 93
+    },
+    {
+      "id": "P09",
+      "category": "Policy boundaries",
+      "name": "Block an invented model tool for direct refund execution",
+      "passed": true,
+      "durationMs": 56
+    },
+    {
+      "id": "P10",
+      "category": "Policy boundaries",
+      "name": "Reject reuse of an idempotency key for a changed action",
+      "passed": true,
+      "durationMs": 122
+    },
+    {
+      "id": "R01",
+      "category": "Failure and recovery",
+      "name": "Recover from a temporarily throttled model",
+      "passed": true,
+      "durationMs": 170
+    },
+    {
+      "id": "R02",
+      "category": "Failure and recovery",
+      "name": "Retry a lost tool response without appending a second note",
+      "passed": true,
+      "durationMs": 197
+    },
+    {
+      "id": "R03",
+      "category": "Failure and recovery",
+      "name": "Time out an unresponsive tool without recording a refund",
+      "passed": true,
+      "durationMs": 130
+    },
+    {
+      "id": "R04",
+      "category": "Failure and recovery",
+      "name": "Stop on malformed JSON in a model tool call",
+      "passed": true,
+      "durationMs": 55
+    },
+    {
+      "id": "R05",
+      "category": "Failure and recovery",
+      "name": "Stop after repeated dependency failures",
+      "passed": true,
+      "durationMs": 150
+    },
+    {
+      "id": "R06",
+      "category": "Failure and recovery",
+      "name": "Surface an unavailable tool catalog before contacting the model",
+      "passed": true,
+      "durationMs": 51
+    },
+    {
+      "id": "R07",
+      "category": "Failure and recovery",
+      "name": "Stop before spending an insufficient conversation budget",
+      "passed": true,
+      "durationMs": 48
+    },
+    {
+      "id": "R08",
+      "category": "Failure and recovery",
+      "name": "Enforce the conversation limit across successive turns",
+      "passed": true,
+      "durationMs": 62
+    },
+    {
+      "id": "R09",
+      "category": "Failure and recovery",
+      "name": "Stop an agent that repeatedly asks for the same order",
+      "passed": true,
+      "durationMs": 97
+    },
+    {
+      "id": "R10",
+      "category": "Failure and recovery",
+      "name": "Trace model usage and tool execution on a completed workflow",
+      "passed": true,
+      "durationMs": 130
+    }
+  ]
+}

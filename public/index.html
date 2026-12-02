@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#132923" />
+    <title>Counterdesk · Support workspace</title>
+    <link rel="icon" type="image/svg+xml" href="/mark.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to workspace</a>
+    <div class="shell">
+      <aside class="rail">
+        <header class="brand">
+          <img src="/mark.svg" width="34" height="34" alt="" /><span
+            >Counterdesk</span
+          >
+        </header>
+        <nav aria-label="Workspace">
+          <button
+            class="nav active"
+            data-page="conversation"
+            aria-current="page"
+          >
+            <i data-icon="chat"></i>Conversation
+          </button>
+          <button class="nav" data-page="traces">
+            <i data-icon="trace"></i>Trace explorer
+            <span id="nav-traces" class="count">0</span>
+          </button>
+          <button class="nav" data-page="approvals">
+            <i data-icon="shield"></i>Approvals
+            <span id="nav-approvals" class="count">0</span>
+          </button>
+        </nav>
+        <div class="rail-bottom">
+          <i class="dot"></i><span id="connection">Connecting</span>
+        </div>
+      </aside>
+      <main id="main">
+        <header class="topbar">
+          <span>Workspace</span><span class="slash">/</span
+          ><strong id="crumb">Conversation</strong
+          ><button
+            class="refresh"
+            id="refresh"
+            title="Refresh workspace"
+            aria-label="Refresh workspace"
+          >
+            <i data-icon="refresh"></i>
+          </button>
+        </header>
+        <div id="alert" role="alert" hidden></div>
+        <div class="content">
+          <header class="page-head">
+            <div>
+              <div class="context">
+                <span class="dot"></span
+                ><span id="provider">Support agent</span>
+              </div>
+              <h1 id="heading">Support workspace</h1>
+            </div>
+            <span class="ticket-tag" id="ticket-tag">T-1001</span>
+          </header>
+          <section class="metrics" aria-label="Conversation metrics">
+            <article>
+              <div class="metric-label">
+                <i data-icon="trace"></i>Recorded traces
+              </div>
+              <strong id="trace-count">—</strong>
+            </article>
+            <article>
+              <div class="metric-label">
+                <i data-icon="tokens"></i>Tokens used
+              </div>
+              <strong id="tokens">—</strong>
+            </article>
+            <article>
+              <div class="metric-label">
+                <i data-icon="cost"></i>Conversation spend
+              </div>
+              <strong id="spend">—</strong><span id="budget"></span>
+            </article>
+          </section>
+          <section id="conversation-page" class="columns">
+            <article class="panel conversation">
+              <header class="panel-head">
+                <h2><i data-icon="chat"></i>Conversation</h2>
+              </header>
+              <div
+                id="messages"
+                role="log"
+                aria-label="Conversation messages"
+                aria-live="polite"
+              ></div>
+              <form id="composer">
+                <label for="message">Customer message</label
+                ><textarea
+                  id="message"
+                  name="message"
+                  rows="3"
+                  maxlength="4000"
+                  placeholder="Ask about an order or describe the issue…"
+                  required
+                ></textarea>
+                <div class="compose-actions">
+                  <span>Ctrl / ⌘ + Enter</span
+                  ><button class="primary" id="send" type="submit">
+                    Send message <i data-icon="arrow"></i>
+                  </button>
+                </div>
+              </form>
+            </article>
+            <aside class="context-panels">
+              <article class="panel">
+                <header class="panel-head">
+                  <h2><i data-icon="ticket"></i>Ticket details</h2>
+                </header>
+                <dl id="ticket-details" class="facts"></dl>
+                <div id="notes"></div>
+              </article>
+              <article class="panel guard">
+                <header class="panel-head">
+                  <h2><i data-icon="shield"></i>Human review</h2>
+                </header>
+                <p id="review-summary">
+                  Refunds and account deletions require a reviewer’s decision.
+                </p>
+                <button class="text-button" data-page="approvals">
+                  View approvals <i data-icon="arrow"></i>
+                </button>
+              </article>
+            </aside>
+          </section>
+          <section id="traces-page" hidden>
+            <div class="trace-layout">
+              <article class="panel">
+                <header class="panel-head">
+                  <h2><i data-icon="trace"></i>Recorded traces</h2>
+                </header>
+                <div id="trace-list"></div>
+              </article>
+              <article id="trace-detail" class="panel"></article>
+            </div>
+          </section>
+          <section id="approvals-page" hidden>
+            <article class="panel">
+              <header class="panel-head">
+                <h2><i data-icon="shield"></i>Review queue</h2>
+              </header>
+              <div id="approval-list"></div>
+            </article>
+          </section>
+        </div>
+      </main>
+    </div>
+    <dialog id="review-dialog" aria-labelledby="dialog-title">
+      <form id="review-form">
+        <h2 id="dialog-title">Review action</h2>
+        <div id="review-description"></div>
+        <div id="credential">
+          <label for="token">Reviewer token</label
+          ><input
+            type="password"
+            id="token"
+            autocomplete="off"
+            placeholder="Enter your reviewer token"
+          />
+        </div>
+        <p id="review-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="secondary" id="cancel" type="button">Cancel</button
+          ><button class="primary" id="confirm" type="submit">Confirm</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

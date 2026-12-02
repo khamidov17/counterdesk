@@ -1,0 +1,48 @@
+{
+  "name": "counterdesk-mcp",
+  "version": "0.1.0",
+  "description": "Ticket-scoped Model Context Protocol tools for the Counterdesk support agent",
+  "type": "module",
+  "bin": {
+    "counterdesk-mcp": "dist/cli.js"
+  },
+  "exports": {
+    "./tools": "./dist/tools.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "helpdesk",
+    "support",
+    "stdio"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/khamidov17/counterdesk.git",
+    "directory": "packages/mcp"
+  },
+  "homepage": "https://github.com/khamidov17/counterdesk/tree/main/packages/mcp",
+  "bugs": {
+    "url": "https://github.com/khamidov17/counterdesk/issues"
+  }
+}

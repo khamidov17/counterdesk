@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp,rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+
+test('console routes share a durable ticket, trace and review history across restarts', {timeout:25000}, async () => {
+  const directory = await mkdtemp(join(tmpdir(),'counterdesk-console-'));
+  let child;
+  let base;
+  async function start() {
+    child = spawn(process.execPath,['src/server.ts'],{env:{PATH:process.env.PATH,PORT:'0',DATA_DIR:directory},stdio:['ignore','pipe','pipe']});
+    for await (const line of createInterface({input:child.stdout})) {
+      const match = line.match(/ready at (http:\/\/127\.0\.0\.1:\d+)/);
+      if (match) {base = match[1];return;}
+    }
+    throw Error('Server exited during startup');
+  }
+  async function stop() {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child,'exit'); child.kill('SIGTERM'); await exited;
+    }
+  }
+  const post = (path,data,headers={}) => fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(data)});
+  const state = async () => (await fetch(base+'/api/console')).json();
+  try {
+    await start();
+    assert.equal((await fetch(base+'/')).status,200);
+    assert.equal((await post('/api/run',{}, {Origin:'https://example.org'})).status,403);
+    const run = await post('/api/run',{ticketId:'T-1001',message:'Please refund $7 on O-1001.'});
+    assert.equal((await run.json()).status,'approval_required');
+    const before = await state();
+    const approval = before.approvals[0];
+    assert.equal(approval.amountCents,700);
+    const path = '/api/approvals/'+approval.id;
+    assert.equal((await post(path,{decision:'approve'})).status,401);
+    const approved = await post(path,{decision:'approve'},{Authorization:'Bearer '+before.reviewerToken});
+    assert.equal((await approved.json()).status,'approved');
+    await stop();
+    await start();
+    const restored = await state();
+    assert.equal(restored.approvals[0].status,'approved');
+    assert.equal(restored.messages.length,2);
+    assert.ok(restored.ticket.notes.length > 0);
+    assert.ok(restored.traces.some(t=>t.name==='Human review'));
+    assert.ok(restored.traces.some(t=>t.usage.inputTokens>0 && t.spans.some(s=>s.name==='mcp.initialize')));
+  } finally { await stop(); await rm(directory,{recursive:true,force:true}); }
+});
