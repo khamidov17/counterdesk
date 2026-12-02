@@ -1,250 +1,37 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname } from 'node:path';
-import { createRefundQueue, DEFAULT_LEASE_MS } from './refund-queue.ts';
 import { DatabaseSync } from 'node:sqlite';
+import { fail, HelpdeskError, parse } from './helpdesk-domain.ts';
+import type {
+  Action,
+  Approval,
+  RefundAttempt,
+  RefundGateway,
+  RefundOutcome,
+  RefundReceipt,
+  RefundRequest,
+  ReviewDecision,
+  ReviewEvent,
+  ToolContext,
+  Order,
+} from './helpdesk-domain.ts';
+import { createHttpHandler } from './helpdesk-http.ts';
+import { createRefundProcessor } from './refund-processor.ts';
+import { createRefundQueue, DEFAULT_LEASE_MS } from './refund-queue.ts';
+import { stripeTestGateway } from './stripe-adapter.ts';
 
-export class HelpdeskError extends Error {
-  readonly status: number;
-  readonly code: string;
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
+export { HelpdeskError, stripeTestGateway };
+export type {
+  Approval,
+  RefundAttempt,
+  RefundGateway,
+  RefundOutcome,
+  RefundReceipt,
+  RefundRequest,
+  ReviewEvent,
+};
 
-function fail(status: number, code: string, message: string): never {
-  throw new HelpdeskError(status, code, message);
-}
-
-function object(value: unknown, fields: string[]): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return fail(400, 'invalid_input', 'Expected a JSON object.');
-  }
-  if (Object.keys(value).length !== fields.length || fields.some((k) => !Object.hasOwn(value, k))) {
-    return fail(400, 'invalid_input', 'Missing or unexpected input fields.');
-  }
-  return value as Record<string, unknown>;
-}
-
-function string(value: unknown, maximum: number): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > maximum) {
-    return fail(400, 'invalid_input', 'Invalid text length.');
-  }
-  return value.trim();
-}
-
-function orderId(value: unknown): string {
-  if (typeof value !== 'string' || !/^O-\d{4,12}$/.test(value)) {
-    return fail(400, 'invalid_input', 'Invalid order ID.');
-  }
-  return value;
-}
-
-function cents(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 1_000_000) {
-    return fail(400, 'invalid_input', 'Amount must be 1–1000000 whole cents.');
-  }
-  return value;
-}
-
-type Action =
-  | { name: 'lookup_order'; orderId: string }
-  | { name: 'update_ticket'; note: string }
-  | { name: 'request_refund'; orderId: string; amountCents: number; reason: string }
-  | { name: 'request_account_deletion'; reason: string };
-
-function parse(name: string, input: unknown): Action {
-  switch (name) {
-    case 'lookup_order':
-      return { name, orderId: orderId(object(input, ['orderId']).orderId) };
-    case 'update_ticket':
-      return { name, note: string(object(input, ['note']).note, 2000) };
-    case 'request_account_deletion':
-      return { name, reason: string(object(input, ['reason']).reason, 500) };
-    case 'request_refund': {
-      const a = object(input, ['orderId', 'amountCents', 'reason']);
-      return {
-        name,
-        orderId: orderId(a.orderId),
-        amountCents: cents(a.amountCents),
-        reason: string(a.reason, 500),
-      };
-    }
-    default:
-      return fail(404, 'unknown_tool', 'Unknown tool.');
-  }
-}
-
-export interface Approval {
-  id: string;
-  ticketId: string;
-  kind: 'refund' | 'account_deletion';
-  status: 'pending' | 'processing' | 'approved' | 'denied' | 'failed';
-  createdAt: string;
-  reason: string;
-  orderId?: string;
-  amountCents?: number;
-  providerId?: string;
-  startedAt?: number;
-}
-
-export interface RefundRequest {
-  approvalId: string;
-  paymentIntent: string;
-  amountCents: number;
-  providerId?: string;
-}
-export interface RefundReceipt {
-  id: string;
-  status: 'succeeded' | 'pending' | 'failed';
-}
-export interface RefundGateway {
-  (request: RefundRequest): Promise<RefundReceipt>;
-  reconcile?(request: RefundRequest): Promise<RefundReceipt>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function stripeRefundId(value: unknown): value is string {
-  return typeof value === 'string' && /^re_[a-zA-Z0-9]+$/.test(value);
-}
-
-function stripeReceipt(receipt: Record<string, unknown>, request: RefundRequest): RefundReceipt {
-  if (
-    !stripeRefundId(receipt.id) ||
-    receipt.amount !== request.amountCents ||
-    receipt.currency !== 'usd' ||
-    receipt.payment_intent !== request.paymentIntent ||
-    !isRecord(receipt.metadata) ||
-    receipt.metadata.approval_id !== request.approvalId ||
-    (request.providerId && receipt.id !== request.providerId)
-  ) {
-    return fail(502, 'provider_error', 'Unexpected Stripe refund details.');
-  }
-  switch (receipt.status) {
-    case 'succeeded':
-      return { id: receipt.id, status: 'succeeded' };
-    case 'canceled':
-    case 'failed':
-      return { id: receipt.id, status: 'failed' };
-    case 'pending':
-    case 'requires_action':
-      return { id: receipt.id, status: 'pending' };
-    default:
-      return fail(502, 'provider_error', 'Unknown Stripe refund status.');
-  }
-}
-
-export function stripeTestGateway(key: string): RefundGateway {
-  if (!/^sk_test_[a-zA-Z0-9]+$/.test(key)) throw new Error('Stripe requires a test secret key.');
-  async function readStripe(path: string, init: RequestInit) {
-    let response: Response;
-    try {
-      response = await fetch('https://api.stripe.com/v1/refunds' + path, {
-        ...init,
-        headers: { Authorization: 'Bearer ' + key, ...init.headers },
-        signal: init.signal ?? AbortSignal.timeout(8000),
-        redirect: 'error',
-      });
-    } catch {
-      return fail(503, 'provider_unavailable', 'Stripe did not confirm the refund. Retry this approval.');
-    }
-    if (!response.ok) {
-      await response.body?.cancel();
-      return fail(
-        502,
-        'provider_error',
-        'Stripe could not confirm the refund. Check the Stripe test dashboard.',
-      );
-    }
-    const data: unknown = await response.json().catch(() => null);
-    if (!isRecord(data)) return fail(502, 'provider_error', 'Unexpected Stripe response.');
-    return data;
-  }
-
-  const gateway: RefundGateway = async (request) => {
-    const receipt = request.providerId
-      ? await readStripe('/' + encodeURIComponent(request.providerId), { method: 'GET' })
-      : await readStripe('', {
-          method: 'POST',
-          headers: { 'Idempotency-Key': request.approvalId },
-          body: new URLSearchParams({
-            payment_intent: request.paymentIntent,
-            amount: String(request.amountCents),
-            'metadata[approval_id]': request.approvalId,
-          }),
-        });
-    return stripeReceipt(receipt, request);
-  };
-
-  gateway.reconcile = async (request) => {
-    const query = new URLSearchParams({ payment_intent: request.paymentIntent, limit: '100' });
-    const cursors = new Set<string>();
-    const signal = AbortSignal.timeout(8000);
-    let match: RefundReceipt | undefined;
-    for (;;) {
-      const page = await readStripe('?' + query, { method: 'GET', signal });
-      if (!Array.isArray(page.data) || typeof page.has_more !== 'boolean') {
-        return fail(502, 'provider_error', 'Unexpected Stripe refund list.');
-      }
-      for (const refund of page.data) {
-        if (!isRecord(refund)) return fail(502, 'provider_error', 'Unexpected Stripe refund.');
-        if (!isRecord(refund.metadata) || refund.metadata.approval_id !== request.approvalId) continue;
-        if (match)
-          return fail(409, 'reconciliation_required', 'Multiple Stripe refunds reference this approval.');
-        match = stripeReceipt(refund, request);
-      }
-      if (!page.has_more) break;
-      const cursor = page.data.at(-1)?.id;
-      if (!stripeRefundId(cursor) || cursors.has(cursor)) {
-        return fail(502, 'provider_error', 'Unexpected Stripe pagination cursor.');
-      }
-      cursors.add(cursor);
-      query.set('starting_after', cursor);
-    }
-    if (!match)
-      return fail(
-        409,
-        'reconciliation_required',
-        'No matching refund found. Check the Stripe test dashboard.',
-      );
-    return match;
-  };
-  return gateway;
-}
-
-type ReviewDecision = 'approve' | 'deny' | 'retry';
-
-export interface ReviewEvent {
-  approvalId: string;
-  ticketId: string;
-  action: Approval['kind'];
-  decision: ReviewDecision;
-  status: Approval['status'];
-  startedAt: number;
-  durationMs: number;
-  ok: boolean;
-  errorCode?: string;
-}
-
-export interface RefundAttempt {
-  ticketId: string;
-  approvalId: string;
-  attempt: number;
-  leaseExpiresAt: number;
-  startedAt: number;
-}
-export interface RefundOutcome {
-  status: 'approved' | 'failed' | 'retry_scheduled' | 'needs_attention' | 'fenced';
-  providerEndedAt: number;
-  providerStatus: 'pending' | 'failed' | 'succeeded' | 'unconfirmed';
-  errorCode?: string;
-}
 interface Options {
   onRefundAttempt?: (attempt: RefundAttempt) => (outcome: RefundOutcome) => void;
   onReview?: (event: ReviewEvent) => void;
@@ -256,38 +43,6 @@ interface Options {
   stripePaymentIntent?: string;
   refundGateway?: RefundGateway;
   leaseMs?: number;
-}
-interface ToolContext {
-  ticketId: string;
-  idempotencyKey?: string;
-}
-interface Order {
-  orderId: string;
-  ticketId: string;
-  amountCents: number;
-  refundedCents: number;
-  currency: string;
-  status: string;
-}
-function secureEqual(x: string, y: string): boolean {
-  const digest = (s: string) => createHash('sha256').update(s).digest();
-  return timingSafeEqual(digest(x), digest(y));
-}
-
-async function readBody(req: IncomingMessage): Promise<unknown> {
-  let bytes = 0;
-  const parts: Buffer[] = [];
-  for await (const part of req) {
-    const chunk = Buffer.from(part);
-    bytes += chunk.length;
-    if (bytes > 16384) return fail(413, 'body_too_large', 'Request body exceeds 16 KiB.');
-    parts.push(chunk);
-  }
-  try {
-    return JSON.parse(Buffer.concat(parts).toString());
-  } catch {
-    return fail(400, 'invalid_json', 'Expected valid JSON.');
-  }
 }
 
 export function createHelpdesk(options: Options) {
@@ -512,125 +267,20 @@ export function createHelpdesk(options: Options) {
       return save({ ...item, status: 'processing' });
     });
   }
-
-  async function dispatchRefund(a: Approval) {
-    // Once the provider may forget a write, recovery must use reads exclusively.
-    const stale =
-      !a.providerId && (!Number.isFinite(a.startedAt) || Date.now() - a.startedAt! >= 23 * 3600_000);
-    const send = stale ? gateway.reconcile : gateway;
-    if (!send)
-      return fail(409, 'reconciliation_required', 'Inspect the payment ledger before further action.');
-    return send({
-      approvalId: a.id,
-      amountCents: a.amountCents!,
-      paymentIntent: options.stripePaymentIntent ?? 'demo_' + a.orderId,
-      providerId: a.providerId,
-    });
-  }
-
-  function settleReceipt(latest: Approval, receipt: RefundReceipt) {
-    if (!receipt.id || !['pending', 'failed', 'succeeded'].includes(receipt.status)) {
-      return fail(502, 'provider_error', 'Unexpected gateway receipt.');
-    }
-    if (latest.providerId && latest.providerId !== receipt.id) {
-      return fail(409, 'reconciliation_required', 'Gateway returned a conflicting refund.');
-    }
-    latest.providerId = receipt.id;
-    if (receipt.status === 'pending') return save(latest);
-    if (receipt.status === 'failed') {
-      note(latest.ticketId, 'Payment provider marked refund ' + receipt.id + ' failed.');
-      return save({ ...latest, status: 'failed' });
-    }
-    db.prepare('UPDATE orders SET refunded=refunded+? WHERE ticket=? AND id=?').run(
-      latest.amountCents!,
-      latest.ticketId,
-      latest.orderId!,
-    );
-    note(
-      latest.ticketId,
-      'Refunded ' + latest.amountCents + ' USD cents on order ' + latest.orderId + ' (' + receipt.id + ').',
-    );
-    return save({ ...latest, status: 'approved' });
-  }
-
-  let nextTraceWarningAt = 0;
-  function observeRefund<T>(operation: () => T): T | undefined {
-    try {
-      return operation();
-    } catch {
-      // Trace storage is independent of the payments ledger. Do not expose hook errors or flood logs.
-      const now = Date.now();
-      if (now >= nextTraceWarningAt) {
-        nextTraceWarningAt = now + 60_000;
-        process.emitWarning('Could not record refund worker telemetry.', {
-          code: 'REFUND_TRACE_UNAVAILABLE',
-        });
-      }
-    }
-  }
-
-  // Claim and settle in separate transactions. No database lock spans provider I/O.
-  async function processRefund(id = jobs.next(Date.now()), propagate = false): Promise<boolean> {
-    if (!id) return false;
-    const work = tx(() => {
-      const startedAt = Date.now();
-      const lease = jobs.claim(id, startedAt, leaseMs);
-      if (!lease) return;
-      const approval = getApproval(id);
-      // Start the provider idempotency window on the first delivery attempt.
-      if (approval.startedAt === undefined) {
-        approval.startedAt = Date.now();
-        save(approval);
-      }
-      return { lease, approval, startedAt };
-    });
-    if (!work) return false;
-    const { lease, approval, startedAt } = work;
-    const trace = observeRefund(() =>
-      options.onRefundAttempt?.({
-        ticketId: approval.ticketId,
-        approvalId: id,
-        attempt: lease.attempt,
-        startedAt,
-        leaseExpiresAt: startedAt + leaseMs,
-      }),
-    );
-    let providerEndedAt: number | undefined;
-    let providerStatus: RefundOutcome['providerStatus'] = 'unconfirmed';
-    let status: RefundOutcome['status'] = 'failed';
-    let errorCode: string | undefined;
-    function retry(code: string, attention: boolean): RefundOutcome['status'] {
-      const state = jobs.retry(lease.id, lease.attempt, code, attention);
-      return state === 'attention' ? 'needs_attention' : 'retry_scheduled';
-    }
-    try {
-      const receipt = await dispatchRefund(approval);
-      providerEndedAt = Date.now();
-      if (['pending', 'failed', 'succeeded'].includes(receipt.status)) providerStatus = receipt.status;
-      status = tx(() => {
-        if (!jobs.owns(lease.id, lease.token)) return 'fenced';
-        const settled = settleReceipt(getApproval(lease.id), receipt);
-        if (settled.status === 'processing') return retry('provider_pending', false);
-        jobs.finish(lease.id);
-        return settled.status === 'approved' ? 'approved' : 'failed';
-      });
-    } catch (error) {
-      providerEndedAt ??= Date.now();
-      const code = error instanceof HelpdeskError ? error.code : 'provider_unavailable';
-      errorCode = ['provider_error', 'provider_unavailable', 'reconciliation_required'].includes(code)
-        ? code
-        : 'refund_error';
-      status = tx(() =>
-        jobs.owns(lease.id, lease.token) ? retry(code, code === 'reconciliation_required') : 'fenced',
-      );
-      if (propagate) throw error;
-    } finally {
-      observeRefund(() =>
-        trace?.({ status, providerStatus, providerEndedAt: providerEndedAt ?? Date.now(), errorCode }),
-      );
-    }
-    return true;
-  }
+  const { processRefund } = createRefundProcessor({
+    jobs,
+    gateway,
+    paymentIntent: options.stripePaymentIntent,
+    leaseMs,
+    onRefundAttempt: options.onRefundAttempt,
+    tx,
+    getApproval,
+    save,
+    note,
+    creditOrder(ticket, orderId, cents) {
+      db.prepare('UPDATE orders SET refunded=refunded+? WHERE ticket=? AND id=?').run(cents, ticket, orderId);
+    },
+  });
 
   async function decide(
     id: string,
@@ -672,55 +322,13 @@ export function createHelpdesk(options: Options) {
     }
   }
 
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    const tool = /^\/api\/tools\/([a-z_]+)$/.exec(url.pathname);
-    const review = /^\/api\/approvals\/([\w-]+)$/.exec(url.pathname);
-    const queue = url.pathname === '/api/approvals';
-    if (!tool && !review && !queue) return false;
-    let data: unknown;
-    let status = 200;
-    try {
-      const ticketId = String(req.headers['x-ticket-id'] ?? '');
-      if (
-        !secureEqual(
-          req.headers.authorization ?? '',
-          'Bearer ' + (tool ? tokenForTicket(ticketId) : options.reviewerToken),
-        )
-      ) {
-        fail(401, 'unauthorized', 'Valid credentials are required.');
-      }
-      if (tool && req.method === 'POST') {
-        data = await execute(tool[1]!, await readBody(req), {
-          ticketId,
-          idempotencyKey: req.headers['idempotency-key'] as string | undefined,
-        });
-      } else if (review && req.method === 'POST') {
-        const { decision } = object(await readBody(req), ['decision']);
-        if (decision !== 'approve' && decision !== 'deny' && decision !== 'retry')
-          return fail(400, 'invalid_input', 'Invalid review decision.');
-        const approval = await decide(review[1]!, decision, { deferRefund: true });
-        data = approval;
-        if (approval.status === 'processing') status = 202;
-      } else if (queue && req.method === 'GET') {
-        data = listApprovals(url.searchParams.get('ticketId') ?? undefined);
-      } else fail(405, 'method_not_allowed', 'Unsupported HTTP method.');
-    } catch (err) {
-      const e =
-        err instanceof HelpdeskError
-          ? err
-          : new HelpdeskError(500, 'internal_error', 'Helpdesk request failed.');
-      status = e.status;
-      data = { error: { code: e.code, message: e.message } };
-    }
-    res.writeHead(status, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    });
-    res.end(JSON.stringify(data));
-    return true;
-  }
+  const handle = createHttpHandler({
+    reviewerToken: options.reviewerToken,
+    tokenForTicket,
+    execute,
+    decide,
+    listApprovals,
+  });
 
   return {
     execute,
