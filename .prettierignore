@@ -1,0 +1,9 @@
+node_modules
+dist
+reports
+package-lock.json
+docs
+public
+*.md
+packages/mcp/package-lock.json
+.github
