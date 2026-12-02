@@ -2,27 +2,24 @@
 
 Connect an MCP client to the Counterdesk helpdesk API. Each server process operates on one ticket chosen by its host. Refund and account deletion tools create requests that a human reviews in the helpdesk.
 
-## Run from a checkout
+## Install a GitHub release
 
-Requires Node.js 24 or later and a running Counterdesk API. From this package directory:
+Use Node.js 24 or later and a running Counterdesk API. From the directory where you want to install the client, download the versioned release and verify its checksum:
 
 ```sh
-npm run build
-export HELPDESK_BASE_URL=http://127.0.0.1:4317
-export HELPDESK_TICKET_ID=T-1001
-# Supply the same agent credential configured by the API operator.
-export HELPDESK_AGENT_TOKEN=replace-with-your-agent-token
-node dist/cli.js
+gh release download v0.1.2 --repo khamidov17/counterdesk \
+  --pattern 'counterdesk-mcp-0.1.2.tgz' --pattern 'SHA256SUMS'
+shasum -a 256 -c SHA256SUMS
+npm install --offline --ignore-scripts --no-audit --no-fund ./counterdesk-mcp-0.1.2.tgz
 ```
 
-The server reads newline-delimited MCP JSON-RPC on stdin. Point your MCP host at the installed executable or at the built CLI. For example, from a checkout:
+You can also download both files from the [release page](https://github.com/khamidov17/counterdesk/releases/tag/v0.1.2). The archive contains the built stdio server and has zero runtime dependencies. In your MCP host, set the command to the **absolute path** to the installed executable. Supply the agent token configured on the helpdesk server and the ticket it belongs to.
 
 ```json
 {
   "mcpServers": {
     "counterdesk": {
-      "command": "node",
-      "args": ["/absolute/path/to/counterdesk/packages/mcp/dist/cli.js"],
+      "command": "/absolute/path/to/your/project/node_modules/.bin/counterdesk-mcp",
       "env": {
         "HELPDESK_BASE_URL": "http://127.0.0.1:4317",
         "HELPDESK_TICKET_ID": "T-1001",
@@ -33,7 +30,7 @@ The server reads newline-delimited MCP JSON-RPC on stdin. Point your MCP host at
 }
 ```
 
-To install the **packed release** locally, run `npm pack` in this folder, then `npm install --global ./counterdesk-mcp-0.1.1.tgz`. Set the host's command to `counterdesk-mcp` and remove its arguments. For a version available on the public registry, the equivalent host configuration is `"command": "npx", "args": ["-y", "counterdesk-mcp@0.1.1"]`.
+On Windows, point the host's command at `node` and set its arguments to the absolute path to `node_modules/counterdesk-mcp/dist/cli.js`. For a source checkout, run `npm run build` from `packages/mcp` and pass the path to that directory's `dist/cli.js` instead. The server communicates over stdin and stdout. The Counterdesk console starts its own MCP subprocess automatically.
 
 ## Tools
 
@@ -53,9 +50,9 @@ Remote helpdesk origins require HTTPS. Plain HTTP is supported on loopback. A tr
 ## Development and release
 
 ```sh
-npm install
+npm ci
 npm test
 npm pack --dry-run
 ```
 
-The package ships executable JavaScript and has zero runtime dependencies. Its build uses Node's TypeScript type-stripping API. The official MCP SDK is a development dependency for interoperability tests. Tag releases with the package version and record changes in CHANGELOG.md.
+The package ships executable JavaScript and has zero runtime dependencies. Its build uses Node's TypeScript type-stripping API. The official MCP SDK is a development dependency for interoperability tests. The [release guide](https://github.com/khamidov17/counterdesk/blob/main/docs/releasing.md) covers version tags and archive verification.

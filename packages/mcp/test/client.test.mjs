@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import metadata from "../package.json" with { type: "json" };
 import http from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -35,9 +36,10 @@ test("official MCP client discovers tools and calls the helpdesk over stdio", as
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => new Promise((resolve) => server.close(resolve)));
+  const installed = process.env.COUNTERDESK_MCP_TEST_BIN;
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [fileURLToPath(new URL("../dist/cli.js", import.meta.url))],
+    command: installed ?? process.execPath,
+    args: installed ? [] : [fileURLToPath(new URL("../dist/cli.js", import.meta.url))],
     env: {
       HELPDESK_BASE_URL: `http://127.0.0.1:${server.address().port}`,
       HELPDESK_AGENT_TOKEN: "test-agent",
@@ -47,7 +49,7 @@ test("official MCP client discovers tools and calls the helpdesk over stdio", as
   const client = new Client({ name: "counterdesk-sdk-test", version: "1.0.0" });
   await client.connect(transport);
   t.after(() => client.close());
-  assert.equal(client.getServerVersion().name, "counterdesk-mcp");
+  assert.deepEqual(client.getServerVersion(), { name: metadata.name, version: metadata.version });
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((tool) => tool.name),

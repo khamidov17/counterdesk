@@ -4,15 +4,25 @@
 
 A TypeScript support agent that can look up orders, update tickets, and request refunds through MCP. A human approves each refund in a separate console. The reviewer gets a durable acknowledgement before the worker contacts the payment provider. If the worker dies after payment, its replacement can recover the receipt and update the ticket once.
 
-![A $5 refund in the local demo, from the customer request through tool calls, human approval and the ticket receipt](docs/refund-walkthrough.gif)
+**Run the demo** with Node.js 24 and `npm start` from a checkout. The default demo works offline. For a standalone MCP client, install the [versioned GitHub release](https://github.com/khamidov17/counterdesk/releases/tag/v0.1.2) using the [client setup guide](packages/mcp/README.md).
 
-**Try it in one minute:** clone the repository and run `npm start` with Node.js 24. The default demo works offline. The hosted integrations use OpenAI tool calling, Stripe test payments and an OpenTelemetry collector.
+## What happens if the worker dies after payment?
+
+A refund crosses two systems. The payment provider can accept the money movement moments before the local process dies. In the crash test, the replacement worker sends the same approval ID, receives the existing provider receipt and commits one debit and one ticket note. The test checks the provider receipt count, local balance and ticket notes against separate ledgers. Run it with Node 24 from the repo root:
+
+```sh
+node --test --test-name-pattern='SIGKILL at after-receipt' tests/refund-worker.test.mjs
+```
+
+The lease controls which worker can update the local ledger. The approval ID lets the provider recognize a repeated payment request. If the first attempt is at least 23 hours old and its receipt ID is still unknown, the Stripe adapter uses read-only reconciliation. An ambiguous match keeps the amount reserved for review.
+
+The default 30-second lease gives a slow worker time to finish and makes a replacement wait after a crash. The focused test shortens the lease. With the default settings and a simulated provider, recovery after payment took **30.094 s**. The [benchmark](docs/refund-performance.md) includes raw timings, the recovery cost, and the conditions that would justify moving the queue to PostgreSQL.
 
 | Engineering decision | Where to inspect it |
 |---|---|
 | A refund needs a matching order lookup, a ticket-scoped credential and a human decision. | [Agent runtime](src/agent.ts) · [Helpdesk and reviewer API](src/helpdesk.ts) |
 | One transaction accepts the approval and enqueues the refund. An expired lease lets a replacement finish the job. | [Queue implementation](src/refund-queue.ts) · [Process-crash and concurrency tests](tests/refund-worker.test.mjs) |
-| Two workers settled a median 114.52 simulated refunds/s. Killing a worker after payment resulted in two provider requests and one receipt. | [Benchmark, limitations and database choice](docs/refund-performance.md) · [Raw measurements](reports/refund-benchmark.json) |
+| Two workers settled a median 114.52 simulated refunds/s. Killing a worker after payment resulted in two provider requests and one receipt. | [Benchmark, limitations and database choice](docs/refund-performance.md) · [Raw measurements](reports/refund-benchmark.json) · [GitHub benchmark run](https://github.com/khamidov17/counterdesk/actions/runs/46942781575) |
 | The operator can locate blocked payments, investigate an ambiguous outcome and resume the same job. | [Worker runbook and console screenshot](docs/refund-operations.md) |
 | Model attempts reserve budget before sending. A timeout retains the reservation when usage is unknown. | [Billing policy](docs/agent-runtime.md) · [Runtime tests](tests/agent.test.mjs) |
 | The regression suite measures workflow state, including balances and ticket notes. | [30-scenario scorecard](reports/evaluation.md) · [CI runs](https://github.com/khamidov17/counterdesk/actions/workflows/ci.yml) |
@@ -36,17 +46,31 @@ Open **http://127.0.0.1:4317**. The demo uses Node's built-in SQLite and a scrip
 
 The default refund gateway uses a local ledger. To issue a refund against a Stripe test payment, configure a test key, its PaymentIntent and a private reviewer credential. For natural-language planning with a hosted model, set the OpenAI configuration below.
 
+![A $5 refund in the local demo, from the customer request through tool calls, human approval and the ticket receipt](docs/refund-walkthrough.gif)
+
 ## How a refund travels
 
-| Component | Responsibility |
-|---|---|
-| Operator console | Submits a customer turn and displays review decisions and traces. The loopback listener accepts same-origin browser traffic. |
-| Agent runtime | Loads conversation history, reserves the next model call's maximum estimated cost and exposes a four-tool allowlist. |
-| MCP subprocess | Discovers tools and translates strict, ticket-scoped stdio calls into authenticated helpdesk HTTP requests. The child receives only its agent credential and selected ticket context. |
-| Helpdesk | Validates inputs again, records proposals, reserves refundable balances and enforces the separate reviewer credential. SQLite transactions protect local mutations. |
-| Refund worker | Claims a time-limited lease, calls the provider outside the transaction and commits the receipt, balance and ticket note together. |
-| Payment adapter | Uses Stripe test-mode refunds and a stable provider idempotency key. A lost response can be reconciled with the same approval. |
-| Trace store | Persists each step and its token/cost attributes. An optional OTLP/HTTP exporter forwards completed traces to a collector. |
+The agent can propose a refund through MCP. The reviewer authorizes it through a separate HTTP endpoint. After authorization, an independently running worker can finish the refund even if the console goes offline.
+
+```mermaid
+sequenceDiagram
+    participant R as Reviewer
+    participant A as Helpdesk API
+    participant D as SQLite
+    participant W as Refund worker
+    participant P as Payment provider
+    R->>A: Approve a specific refund
+    A->>D: Commit decision and job together
+    A-->>R: 202 Accepted
+    W->>D: Claim job with expiring lease
+    W->>P: Submit with approval ID
+    alt Confirmed receipt and valid lease
+        P-->>W: Refund receipt
+        W->>D: Commit balance, receipt and ticket note
+    else Lost response
+        W->>D: Schedule retry if lease is still valid
+    end
+```
 
 ![Recorded model and tool calls in the trace explorer](docs/trace.png)
 
@@ -94,6 +118,6 @@ To check the harness without making a paid request, run `npm run evaluate:provid
 - [Stripe sandbox setup and one-cent verification](docs/stripe.md)
 - [Runtime, retries and spending limits](docs/agent-runtime.md)
 - [OpenTelemetry collector verification](docs/tracing.md)
-- [Versioning and npm release](docs/releasing.md)
+- [Versioned GitHub releases and package verification](docs/releasing.md)
 
 MIT licensed. Contributions can be checked locally with the same verification commands used by CI.

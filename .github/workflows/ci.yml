@@ -16,5 +16,8 @@ jobs:
       - run: npm test
       - run: npm run evaluate
       - run: node scripts/evaluate-provider.mjs --demo
-      - run: npm pack --dry-run
-        working-directory: packages/mcp
+      - name: Install and exercise the packed MCP executable
+        run: |
+          archive_dir=$(mktemp -d)
+          (cd packages/mcp && npm pack --pack-destination "$archive_dir")
+          bash scripts/verify-mcp-archive.sh "$archive_dir"/*.tgz
