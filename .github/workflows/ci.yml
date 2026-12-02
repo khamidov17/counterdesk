@@ -13,6 +13,7 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix packages/mcp
       - run: npm run typecheck
+      - run: npm run lint
       - run: npm test
       - run: npm run evaluate
       - run: node scripts/evaluate-provider.mjs --demo
