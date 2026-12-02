@@ -11,8 +11,8 @@ test('console routes share a durable ticket, trace and review history across res
   const directory = await mkdtemp(join(tmpdir(),'counterdesk-console-'));
   let child;
   let base;
-  async function start() {
-    child = spawn(process.execPath,['src/server.ts'],{env:{PATH:process.env.PATH,PORT:'0',DATA_DIR:directory,HELPDESK_AGENT_TOKEN:'external-test-token'},stdio:['ignore','pipe','pipe']});
+  async function start(workerMode = "embedded") {
+    child = spawn(process.execPath,['src/server.ts'],{env:{PATH:process.env.PATH,REFUND_WORKER_MODE:workerMode,PORT:'0',DATA_DIR:directory,HELPDESK_AGENT_TOKEN:'external-test-token'},stdio:['ignore','pipe','pipe']});
     for await (const line of createInterface({input:child.stdout})) {
       const match = line.match(/ready at (http:\/\/127\.0\.0\.1:\d+)/);
       if (match) {base = match[1];return;}
@@ -27,7 +27,7 @@ test('console routes share a durable ticket, trace and review history across res
   const post = (path,data,headers={}) => fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(data)});
   const state = async () => (await fetch(base+'/api/console')).json();
   try {
-    await start();
+    await start("external");
     assert.equal((await fetch(base+'/')).status,200);
     assert.equal((await post('/api/run',{}, {Origin:'https://example.org'})).status,403);
     const scopedHeaders = {Authorization:'Bearer external-test-token','X-Ticket-Id':'T-1001'};
@@ -44,10 +44,17 @@ test('console routes share a durable ticket, trace and review history across res
     const path = '/api/approvals/'+approval.id;
     assert.equal((await post(path,{decision:'approve'})).status,401);
     const approved = await post(path,{decision:'approve'},{Authorization:'Bearer '+before.reviewerToken});
-    assert.equal((await approved.json()).status,'approved');
+    assert.equal(approved.status,202);
+    assert.equal((await approved.json()).status,'processing');
+    assert.equal((await state()).queue.outstanding,1);
     await stop();
     await start();
-    const restored = await state();
+    let restored;
+    for (let i = 0; i < 100; i++) {
+      restored = await state();
+      if (!restored.queue.outstanding) break;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
     assert.equal(restored.approvals[0].status,'approved');
     assert.equal(restored.messages.length,2);
     assert.ok(restored.ticket.notes.length > 0);

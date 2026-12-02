@@ -1,6 +1,6 @@
 {
   "name": "counterdesk",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -18,7 +18,9 @@
     "evaluate": "node scripts/evaluate.mjs",
     "stripe:verify": "node --env-file-if-exists=.env scripts/verify-stripe-test.mjs",
     "preevaluate:provider": "npm run build",
-    "evaluate:provider": "node --env-file-if-exists=.env scripts/evaluate-provider.mjs"
+    "evaluate:provider": "node --env-file-if-exists=.env scripts/evaluate-provider.mjs",
+    "worker": "node --env-file-if-exists=.env src/worker-main.ts",
+    "benchmark:refunds": "node scripts/benchmark-refunds.mjs"
   },
   "devDependencies": {
     "@types/node": "24.10.1",

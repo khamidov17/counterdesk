@@ -1,0 +1,110 @@
+{
+  "measuredAt": "2026-12-02T18:38:48.787Z",
+  "node": "v24.22.3",
+  "sqlite": "3.54.1",
+  "platform": "linux",
+  "architecture": "x64",
+  "kernel": "6.18.64",
+  "cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+  "availableParallelism": 9,
+  "hostMemoryBytes": 10451398656,
+  "cpuQuota": null,
+  "memoryLimit": null,
+  "workload": {
+    "jobs": 250,
+    "concurrency": 8,
+    "providerDelayMs": 10,
+    "pollMs": 250,
+    "leaseMs": 30000,
+    "repetitions": 3,
+    "localReviewAndWorkerTracing": true
+  },
+  "targets": {
+    "twoWorkerMinimumRefundsPerSecond": 50,
+    "maximumP95ApprovalMs": 150,
+    "maximumRecoveryMs": 31500
+  },
+  "runs": [
+    {
+      "repetition": 1,
+      "workers": 1,
+      "jobs": 250,
+      "elapsedMs": 3369.3,
+      "refundsPerSecond": 74.2,
+      "approvalP95Ms": 25.82,
+      "settlementP95Ms": 2761,
+      "receipts": 250,
+      "providerRequests": 250
+    },
+    {
+      "repetition": 1,
+      "workers": 2,
+      "jobs": 250,
+      "elapsedMs": 2183,
+      "refundsPerSecond": 114.52,
+      "approvalP95Ms": 18.94,
+      "settlementP95Ms": 1782,
+      "receipts": 250,
+      "providerRequests": 250
+    },
+    {
+      "repetition": 2,
+      "workers": 2,
+      "jobs": 250,
+      "elapsedMs": 2189.19,
+      "refundsPerSecond": 114.2,
+      "approvalP95Ms": 9.63,
+      "settlementP95Ms": 1923,
+      "receipts": 250,
+      "providerRequests": 250
+    },
+    {
+      "repetition": 2,
+      "workers": 1,
+      "jobs": 250,
+      "elapsedMs": 3291.76,
+      "refundsPerSecond": 75.95,
+      "approvalP95Ms": 13.52,
+      "settlementP95Ms": 2935,
+      "receipts": 250,
+      "providerRequests": 250
+    },
+    {
+      "repetition": 3,
+      "workers": 1,
+      "jobs": 250,
+      "elapsedMs": 3483.2,
+      "refundsPerSecond": 71.77,
+      "approvalP95Ms": 9.95,
+      "settlementP95Ms": 3150,
+      "receipts": 250,
+      "providerRequests": 250
+    },
+    {
+      "repetition": 3,
+      "workers": 2,
+      "jobs": 250,
+      "elapsedMs": 2075.39,
+      "refundsPerSecond": 120.46,
+      "approvalP95Ms": 8.04,
+      "settlementP95Ms": 1813,
+      "receipts": 250,
+      "providerRequests": 250
+    }
+  ],
+  "recovery": [
+    {
+      "phase": "before-send",
+      "killToObservedSettlementMs": 30075.22,
+      "providerRequests": 1,
+      "receipts": 1
+    },
+    {
+      "phase": "after-receipt",
+      "killToObservedSettlementMs": 30094.49,
+      "providerRequests": 2,
+      "receipts": 1
+    }
+  ],
+  "targetsMet": true
+}

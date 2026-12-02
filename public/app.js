@@ -303,7 +303,7 @@ function review(item, decision) {
   reviewAction = { id: item.id, decision };
   const processing = item.status === "processing";
   $("#dialog-title").textContent =
-    processing ? "Check this refund’s status?" : decision === "deny" ? "Deny this request?" : "Approve this action?";
+    processing ? "Resume this refund job?" : decision === "deny" ? "Deny this request?" : "Approve this action?";
   const refundModes = {
     demo: "Local refund simulation",
     "stripe-test": "Stripe test mode",
@@ -322,11 +322,29 @@ function review(item, decision) {
   $("#token").required = !state.reviewerToken;
   $("#token").value = "";
   $("#confirm").textContent =
-    processing ? "Check provider status" : decision === "deny" ? "Deny request" : "Approve action";
+    processing ? "Resume worker retries" : decision === "deny" ? "Deny request" : "Approve action";
   $("#review-dialog").showModal();
   (state.reviewerToken ? $("#cancel") : $("#token")).focus();
 }
+function describeQueue(queue) {
+  const age = queue.oldestAt == null ? "" : " · Oldest " + duration(Math.max(0, Date.now() - queue.oldestAt));
+  return (queue.outstanding ?? 0) + " outstanding" + age + " · " +
+    (queue.retries ?? 0) + " retries on outstanding jobs · " + (queue.attention ?? 0) + " need reconciliation";
+}
 function renderApprovals() {
+  const health = $("#queue-health");
+  const queue = state.queue || {};
+  health.replaceChildren(element("h3", "", "Refund worker queue"));
+  const summary = element("p", "", describeQueue(queue));
+  summary.id = "queue-totals";
+  health.append(summary);
+  for (const issue of queue.exceptions || []) {
+    const link = element("a", "", issue.ticket + " · " + issue.approvalId + " · " + issue.lastError);
+    link.href = "?ticketId=" + encodeURIComponent(issue.ticket) + "#approvals";
+    const line = element("p", "small");
+    line.append(link);
+    health.append(line);
+  }
   const approvals = [...(state.approvals || [])].sort(
     (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
   );
@@ -346,6 +364,7 @@ function renderApprovals() {
         "Refund and account deletion requests will appear here before they can be executed.",
       ),
     );
+  const jobs = new Map((state.refundJobs || []).map(job => [job.approvalId, job]));
   for (const item of approvals) {
     const row = element("article", "approval");
     const header = element("div", "approval-title");
@@ -364,16 +383,23 @@ function renderApprovals() {
           .join(" · "),
       ),
     );
-    if (item.status === "pending" || item.status === "processing") {
+    const job = jobs.get(item.id);
+    if (job) {
+      const details = ["Worker " + job.state, "Attempts " + job.attempts, job.lastError];
+      if (job.state === "ready") details.push("Eligible " + when(job.dueAt));
+      if (job.state === "leased") details.push("Lease expires " + when(job.dueAt));
+      row.append(element("p", "small", details.filter(Boolean).join(" · ")));
+    }
+    if (item.status === "pending" || job?.state === "attention") {
       const actions = element("div", "approval-actions");
       const approve = element(
         "button",
         "primary",
         item.status === "processing"
-          ? "Check provider status"
+          ? "Resume retries"
           : "Review approval",
       );
-      approve.addEventListener("click", () => review(item, "approve"));
+      approve.addEventListener("click", () => review(item, job?.state === "attention" ? "retry" : "approve"));
       actions.append(approve);
       if (item.status === "pending") {
         const deny = element("button", "secondary", "Deny request");
@@ -430,6 +456,8 @@ async function refresh() {
       snapshot = changed;
       state = next;
       render();
+    } else if (state.queue?.oldestAt != null) {
+      $("#queue-totals").textContent = describeQueue(state.queue);
     }
     $("#connection").textContent = "Workspace connected";
     $(".rail-bottom").dataset.connected = "true";
@@ -519,3 +547,7 @@ $("#review-dialog").addEventListener("cancel", (event) => {
 });
 $("#send").disabled = true;
 refresh();
+
+setInterval(() => {
+  if (!document.hidden && !busy && !reviewAction && (location.hash === "#approvals" || state.refundJobs?.length)) refresh();
+}, 2000);

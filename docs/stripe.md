@@ -15,15 +15,15 @@ export REVIEWER_TOKEN="$(openssl rand -hex 32)"  # use this token in the review 
 npm start
 ```
 
-Open the console, ask for a USD 12.00 refund on `O-1001`, and inspect the proposed amount and order. At this point the helpdesk has only reserved 1,200 cents locally. The reviewer can deny the request to release the reservation. Approving sends the amount and bound PaymentIntent to Stripe. A successful receipt updates the order and appends a ticket note containing the refund ID. Find that ID under **Payments** in your Stripe test dashboard and compare the amount.
+Open the console, ask for a USD 12.00 refund on `O-1001`, and inspect the proposed amount and order. At this point the helpdesk has only reserved 1,200 cents locally. The reviewer can deny the request to release the reservation. Approving durably queues the amount and bound PaymentIntent for the refund worker. A successful receipt updates the order and appends a ticket note containing the refund ID. Find that ID under **Payments** in your Stripe test dashboard and compare the amount.
 
 ## Retries and delayed receipts
 
-The approval UUID is the Stripe idempotency key. If the response is lost, approve the same request again. Its persisted status remains `processing` and reserves the amount until the outcome is known. With a recorded provider refund ID, a retry fetches its status using a read-only request. A pending result requires another reviewer retry. The helpdesk records the debit exactly once after Stripe reports success.
+The approval UUID is the Stripe idempotency key. After a lost response, the worker retries the original approval with the same key. The persisted status stays `processing` and reserves the amount until the outcome is known. With a recorded provider refund ID, the worker fetches its status using a read-only request. A pending result schedules a later poll. The helpdesk records the debit exactly once after Stripe reports success.
 
-If the server still has no refund ID 23 hours after the first attempt, choose **Check provider status**. The helpdesk reads every page of refunds for the configured PaymentIntent. It accepts a single refund whose approval UUID, PaymentIntent, amount and currency match the request. A successful receipt settles the local ledger, a failed receipt releases the reservation, and a pending receipt saves its ID for the next check. Recovery uses only GET requests after this cutoff because Stripe can prune old idempotency keys.
+If the worker still has no refund ID 23 hours after the first attempt, it reads the refund list for the configured PaymentIntent. It accepts a single refund whose approval UUID, PaymentIntent, amount and currency match the request. A successful receipt settles the local ledger, a failed receipt releases the reservation, and a pending receipt saves its ID for the next check. Recovery uses only GET requests after this cutoff because Stripe can prune old idempotency keys.
 
-If Stripe returns no match or conflicting records, the amount stays reserved. Inspect the PaymentIntent and the approval UUID in Stripe’s test dashboard and request logs. The reviewer can check again when Stripe has a matching record. Status checks require a reviewer action.
+If the provider cannot establish a single matching outcome, the amount stays reserved. Inspect the PaymentIntent and approval UUID in the Stripe test dashboard and request logs. The reviewer can select **Resume retries** on the original approval once the discrepancy has been investigated. The [operator guide](refund-operations.md) describes the retry schedule and reconciliation queue.
 
 Without Stripe configuration, the application exercises the same review workflow against a local ledger. Local receipt IDs begin with `demo_`. The credential-free adapter tests check request construction, restart recovery and pending receipts:
 

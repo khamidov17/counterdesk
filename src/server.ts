@@ -5,6 +5,7 @@ import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createMcpClient, demoProvider, openAIProvider, runAgent, type Message } from './agent.ts';
 import { createHelpdesk, HelpdeskError } from './helpdesk.ts';
+import { runRefundWorker } from './refund-worker.ts';
 import { createTraceStore } from './telemetry.ts';
 
 const env = process.env;
@@ -29,14 +30,13 @@ const traces = createTraceStore({file:join(directory,'traces.sqlite'),endpoint:e
 const desk = createHelpdesk({
   file:join(directory,'helpdesk.sqlite'),agentToken,reviewerToken,agentTicketId:env.HELPDESK_TICKET_ID,
   stripeTestKey:env.STRIPE_SECRET_KEY,stripePaymentIntent:env.STRIPE_PAYMENT_INTENT,
-  onReview(event) {
-    const trace = traces.begin({conversationId:event.ticketId,ticketId:event.ticketId,name:'Human review',startTime:event.startedAt});
-    trace.onEvent({name:'helpdesk.' + event.action,startTime:event.startedAt,endTime:event.startedAt + event.durationMs,
-      attributes:{'support.approval.id':event.approvalId,'support.decision':event.decision,'support.status':event.status,
-        ...(event.errorCode && {'error.type':event.errorCode})}});
-    trace.end({status:event.ok ? event.status : 'failed'});
-  },
+  onRefundAttempt:traces.onRefundAttempt,
+  onReview:traces.onReview,
 });
+const workerMode = env.REFUND_WORKER_MODE ?? 'embedded';
+if (!['embedded','external'].includes(workerMode)) throw new Error('Invalid REFUND_WORKER_MODE');
+const workerStop = new AbortController();
+const worker = workerMode === 'embedded' ? runRefundWorker(desk.processRefund, workerStop.signal) : Promise.resolve();
 const db = new DatabaseSync(join(directory,'conversations.sqlite'));
 db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,history TEXT NOT NULL DEFAULT '[]',spent REAL NOT NULL DEFAULT 0)");
 const ledger = {
@@ -82,7 +82,7 @@ const server = createServer(async (req,res) => {
       const ticketId = url.searchParams.get('ticketId') ?? 'T-1001';
       const ticket = desk.getTicket(ticketId);
       return json(res,200,{conversationId:ticketId,ticket,messages:history(ticketId),traces:traces.list(ticketId),
-        approvals:desk.listApprovals(ticketId),budgetUsd,spentUsd:ledger.get(ticketId),provider:provider.name,
+        approvals:desk.listApprovals(ticketId),refundJobs:desk.refundJobs(ticketId),queue:desk.queueSummary(),budgetUsd,spentUsd:ledger.get(ticketId),provider:provider.name,
         paymentMode:desk.paymentMode,...(sandboxReviewer && {reviewerToken})});
     }
     if (url.pathname === '/api/run' && req.method === 'POST') {
@@ -129,7 +129,9 @@ server.listen(port,'127.0.0.1',() => {
   if (address && typeof address === 'object') console.log('Counterdesk ready at http://127.0.0.1:' + address.port);
 });
 function stop() {
+  workerStop.abort();
   server.close(async () => {
+    await worker;
     try { await traces.close(); } finally { desk.close(); db.close(); }
   });
 }

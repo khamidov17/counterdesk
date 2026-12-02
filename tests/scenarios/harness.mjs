@@ -84,6 +84,7 @@ export async function withDesk(test) {
         })
       },
       async order() { return desk.execute('lookup_order', { orderId }, { ticketId }) },
+      work: () => desk.processRefund(),
       approvals() { return desk.listApprovals(ticketId) },
       async review(id, decision, role = 'reviewer') {
         const res = await fetch(`${baseUrl}/api/approvals/${id}`, {

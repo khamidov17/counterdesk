@@ -17,3 +17,7 @@ npm view counterdesk-mcp@0.1.1 version dist.integrity
 ```
 
 For later versions, enable an npm trusted publisher for the GitHub repository and workflow file `npm-release.yml`. Bump the package version and update its changelog. Tag that commit with the matching `vX.Y.Z`, then dispatch **Publish MCP to npm** against that tag. The workflow checks the tag, runs verification, and publishes with provenance. npm release versions are immutable.
+
+## Console releases
+
+The console and refund worker share the private root package version. Console releases use tags such as `console-v0.2.0`. The [MCP 0.1.1 release](https://github.com/khamidov17/counterdesk/releases/tag/v0.1.1) has its own installable tarball.
