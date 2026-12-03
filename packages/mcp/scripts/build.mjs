@@ -8,7 +8,10 @@ for (const name of ['tools', 'server', 'cli']) {
   const out = new URL(`dist/${name}.js`, root);
   await writeFile(
     out,
-    stripTypeScriptTypes(source, { mode: 'strip' }).replace('"__PACKAGE_VERSION__"', JSON.stringify(version)),
+    stripTypeScriptTypes(source, { mode: 'strip' }).replace(
+      /["']__PACKAGE_VERSION__["']/,
+      JSON.stringify(version),
+    ),
   );
   if (name === 'cli') await chmod(out, 0o755);
 }
