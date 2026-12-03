@@ -3,7 +3,7 @@
 //
 //   node scripts/evaluate-real-model.mjs [--provider claude-cli|anthropic|openai] [--model <name>]
 //        [--runs 3] [--concurrency 4] [--only W01,A02]
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { providerFromEnv } from '../src/provider-env.ts';
 import { adversarial } from '../tests/scenarios/adversarial.mjs';
@@ -166,8 +166,8 @@ const md = [
   '',
   '| | Model calls | Input tokens | Output tokens | Cost (USD) |',
   '|---|---:|---:|---:|---:|',
-  `| Scripted planner | simulated | ${summary.all.scriptedTokens} (simulated) | | $0 |`,
-  `| Real model, all runs | ${summary.all.modelCalls} | ${summary.all.inputTokens} | ${summary.all.outputTokens} | ${usd(summary.all.costUsd)} |`,
+  `| Scripted planner, all scenarios | simulated | ${summary.all.scriptedTokens} (simulated) | | $0 |`,
+  `| Real model, all runs of the scenarios that consult it | ${summary.consultedModel.modelCalls} | ${summary.consultedModel.inputTokens} | ${summary.consultedModel.outputTokens} | ${usd(summary.consultedModel.costUsd)} |`,
   '',
   model.system === 'claude-cli'
     ? "Input tokens include the CLI's own context (about a thousand tokens per call) and cache writes. Cost is the figure the CLI reports for the run, at list prices."
@@ -198,5 +198,7 @@ const md = [
       ])
     : ['No failures in this run.', '']),
 ];
-await writeFile(new URL('evaluation-real-model.md', base), md.join('\n'));
+// Hand-written notes on how earlier runs changed the agent, kept next to the generated numbers.
+const history = await readFile(new URL('evaluation-real-model-history.md', base), 'utf8').catch(() => '');
+await writeFile(new URL('evaluation-real-model.md', base), md.join('\n') + (history ? '\n' + history : ''));
 console.log(JSON.stringify(summary, null, 2));
