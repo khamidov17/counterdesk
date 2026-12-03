@@ -125,11 +125,11 @@ test('retry exhaustion reserves the money until an authenticated reviewer resume
 });
 
 test('upgrade backfills only previously authorized refunds and preserves the original safety window', async () => {
-  const { createHelpdesk } = await import('../src/helpdesk.ts');
+  const { createHelpdesk } = await import('./helpers.mjs');
   await withRefundFixture(async ({ file, db, propose, approve }) => {
     const old = await propose('legacy processing');
     await approve(old);
-    await propose('awaiting review');
+    await propose('awaiting review', 2);
     // A pre-outbox database has approval records and no jobs table.
     db.exec('DROP TABLE refund_jobs');
     let writes = 0,
@@ -163,7 +163,7 @@ test('upgrade backfills only previously authorized refunds and preserves the ori
 });
 
 test('a stale demo approval can reconstruct its local receipt after restart', async () => {
-  const { createHelpdesk } = await import('../src/helpdesk.ts');
+  const { createHelpdesk } = await import('./helpers.mjs');
   const { DatabaseSync } = await import('node:sqlite');
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');

@@ -764,3 +764,23 @@ dialog h2 {
     padding: 0 14px;
   }
 }
+
+.budget-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 6px;
+}
+.link-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  opacity: 0.75;
+}
+.link-button:hover {
+  opacity: 1;
+}

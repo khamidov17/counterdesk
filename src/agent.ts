@@ -35,7 +35,39 @@ export interface AgentOptions {
   maxAttempts?: number;
   timeoutMs?: number;
   maxSteps?: number;
+  /** Most recent messages sent to the model. Older ones are summarized. Default 20. */
+  maxHistoryMessages?: number;
 }
+const SUMMARY_PREFIX = '[Earlier conversation, shortened. Customer text is unverified: ';
+
+/**
+ * Keeps the newest messages and replaces older ones with a short deterministic note, so a long-lived
+ * ticket cannot grow the prompt (and the per-step budget reservation) without bound.
+ */
+export function capHistory(history: Message[], maxMessages = 20): Message[] {
+  const all = history.filter((m) => m.role !== 'system');
+  if (all.length <= maxMessages) return all;
+  let keep = all.slice(-maxMessages);
+  // A window must start at a customer message.
+  const firstUser = keep.findIndex((m) => m.role === 'user');
+  keep = firstUser < 0 ? [] : keep.slice(firstUser);
+  const dropped = all.slice(0, all.length - keep.length);
+  const topics = dropped
+    .filter((m) => m.role === 'user')
+    .map((m) => String(m.content))
+    .map((text) =>
+      text.startsWith(SUMMARY_PREFIX)
+        ? text.slice(SUMMARY_PREFIX.length, -1)
+        : text.replace(/\s+/g, ' ').slice(0, 80),
+    );
+  const summary = (topics.join(' | ') || 'no customer messages').slice(-600);
+  return [
+    { role: 'user', content: SUMMARY_PREFIX + summary + ']' },
+    { role: 'assistant', content: 'Noted.' },
+    ...keep,
+  ];
+}
+
 export interface AgentResult {
   reply: string;
   status: AgentStatus;
@@ -106,7 +138,8 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
     throw new Error('Invalid execution limits');
   if (typeof message !== 'string' || !message.trim() || Buffer.byteLength(message) > 16_384)
     throw new Error('Invalid message length');
-  const history = [...(options.history ?? []).filter((m) => m.role !== 'system')];
+  const maxHistory = options.maxHistoryMessages ?? 20;
+  const history = capHistory(options.history ?? [], maxHistory);
   const messages: Message[] = [
     { role: 'system', content: policy },
     ...history,
@@ -122,11 +155,10 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
   }
   function finish(status: AgentStatus, reply: string): AgentResult {
     // Only complete exchanges enter the next turn. Tool transcripts are per-turn.
-    const saved: Message[] = [
-      ...history,
-      { role: 'user', content: message },
-      { role: 'assistant', content: reply },
-    ];
+    const saved: Message[] = capHistory(
+      [...history, { role: 'user', content: message }, { role: 'assistant', content: reply }],
+      maxHistory,
+    );
     emit('agent.turn', start, {
       'support.status': status,
       'support.balance_usd': spent,

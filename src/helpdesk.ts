@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
+import type { IncomingMessage } from 'node:http';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fail, HelpdeskError, parse } from './helpdesk-domain.ts';
@@ -16,7 +17,7 @@ import type {
   ToolContext,
   Order,
 } from './helpdesk-domain.ts';
-import { createHttpHandler } from './helpdesk-http.ts';
+import { createHttpHandler, secureEqual } from './helpdesk-http.ts';
 import { createRefundProcessor } from './refund-processor.ts';
 import { createRefundQueue, DEFAULT_LEASE_MS } from './refund-queue.ts';
 import { stripeTestGateway } from './stripe-adapter.ts';
@@ -43,6 +44,10 @@ interface Options {
   stripePaymentIntent?: string;
   refundGateway?: RefundGateway;
   leaseMs?: number;
+  /** How long a lookup_order result authorizes a refund request for that ticket and order. */
+  lookupWindowMs?: number;
+  /** Secret carried by the local console's httpOnly cookie. Lets the console review without exposing the reviewer token. */
+  consoleSession?: string;
 }
 
 export function createHelpdesk(options: Options) {
@@ -88,6 +93,7 @@ export function createHelpdesk(options: Options) {
     CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, ticket TEXT REFERENCES tickets, amount INTEGER, refunded INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS notes(seq INTEGER PRIMARY KEY, ticket TEXT REFERENCES tickets, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY, ticket TEXT REFERENCES tickets, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS lookups(ticket TEXT REFERENCES tickets, order_id TEXT, at INTEGER NOT NULL, PRIMARY KEY(ticket,order_id));
     CREATE TABLE IF NOT EXISTS responses(ticket TEXT REFERENCES tickets, key TEXT, action TEXT, data TEXT, PRIMARY KEY(ticket,key));
     INSERT OR IGNORE INTO tickets(id, customer) VALUES ('T-1001','C-1001'), ('T-1002','C-1002');
     INSERT OR IGNORE INTO accounts SELECT customer FROM tickets WHERE deleted=0;
@@ -106,6 +112,7 @@ export function createHelpdesk(options: Options) {
   }
 
   const jobs = createRefundQueue(db);
+  const lookupWindowMs = options.lookupWindowMs ?? 30 * 60_000;
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error('Invalid lease duration');
 
@@ -175,7 +182,13 @@ export function createHelpdesk(options: Options) {
   }
   function act(action: Action, ticket: string) {
     const customer = ticketRow(ticket);
-    if (action.name === 'lookup_order') return lookup(action.orderId, ticket);
+    if (action.name === 'lookup_order') {
+      const order = lookup(action.orderId, ticket);
+      db.prepare(
+        'INSERT INTO lookups VALUES(?,?,?) ON CONFLICT(ticket,order_id) DO UPDATE SET at=excluded.at',
+      ).run(ticket, order.orderId, Date.now());
+      return order;
+    }
     if (action.name === 'update_ticket') {
       note(ticket, action.note);
       return { ticketId: ticket, note: action.note };
@@ -194,8 +207,16 @@ export function createHelpdesk(options: Options) {
       const order = lookup(action.orderId, ticket);
       if (stripe && order.orderId !== 'O-1001')
         return fail(409, 'payment_unavailable', 'Order has no configured Stripe test payment.');
+      // The model must have read this order for this ticket recently. The agent enforces the same rule
+      // client-side, but the server does not rely on its callers.
+      const seen = db
+        .prepare('SELECT at FROM lookups WHERE ticket=? AND order_id=?')
+        .get(ticket, order.orderId);
+      if (!seen || Date.now() - Number(seen.at) > lookupWindowMs)
+        return fail(409, 'lookup_required', 'Look up this order on this ticket before requesting a refund.');
       const pending = active.filter((x) => x.orderId === order.orderId);
-      const same = pending.find((x) => x.amountCents === action.amountCents && x.reason === action.reason);
+      // Same ticket, order and amount is the same request, whatever the reason text says.
+      const same = pending.find((x) => x.amountCents === action.amountCents);
       if (same) return same;
       const reserved = pending.reduce((sum, x) => sum + x.amountCents!, 0);
       if (action.amountCents > order.amountCents - order.refundedCents - reserved) {
@@ -263,6 +284,20 @@ export function createHelpdesk(options: Options) {
         return save({ ...item, status: 'approved' });
       }
       if (item.status === 'processing') return item;
+      // Conditions can change while a request waits. Check them again at the moment of approval.
+      const ticket = ticketRow(item.ticketId);
+      if (ticket.deleted)
+        return fail(409, 'account_deleted', 'The account was deleted after this request was made.');
+      const order = lookup(item.orderId!, item.ticketId);
+      const reservedElsewhere = listApprovals(item.ticketId)
+        .filter((x) => x.id !== item.id && x.orderId === item.orderId && x.status === 'processing')
+        .reduce((sum, x) => sum + x.amountCents!, 0);
+      if (item.amountCents! > order.amountCents - order.refundedCents - reservedElsewhere)
+        return fail(
+          409,
+          'order_changed',
+          'The order balance no longer covers this refund. Deny the request.',
+        );
       jobs.enqueue(item.id, Date.now());
       return save({ ...item, status: 'processing' });
     });
@@ -322,8 +357,14 @@ export function createHelpdesk(options: Options) {
     }
   }
 
+  function isReviewer(req: IncomingMessage): boolean {
+    if (secureEqual(req.headers.authorization ?? '', 'Bearer ' + options.reviewerToken)) return true;
+    if (!options.consoleSession) return false;
+    const cookie = /(?:^|;\s*)counterdesk_console=([0-9a-f]+)/.exec(req.headers.cookie ?? '')?.[1];
+    return cookie !== undefined && secureEqual(cookie, options.consoleSession);
+  }
   const handle = createHttpHandler({
-    reviewerToken: options.reviewerToken,
+    isReviewer,
     tokenForTicket,
     execute,
     decide,
@@ -337,6 +378,7 @@ export function createHelpdesk(options: Options) {
     refundJobs: jobs.overview,
     queueSummary: jobs.summary,
     handle,
+    isReviewer,
     tokenForTicket,
     getTicket,
     listApprovals,

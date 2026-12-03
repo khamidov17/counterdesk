@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fail, HelpdeskError, object } from './helpdesk-domain.ts';
 import type { Approval, ReviewDecision, ToolContext } from './helpdesk-domain.ts';
 
-function secureEqual(x: string, y: string): boolean {
+export function secureEqual(x: string, y: string): boolean {
   const digest = (s: string) => createHash('sha256').update(s).digest();
   return timingSafeEqual(digest(x), digest(y));
 }
@@ -25,7 +25,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
 }
 
 interface Deps {
-  reviewerToken: string;
+  isReviewer(req: IncomingMessage): boolean;
   tokenForTicket(ticketId: string): string;
   execute(name: string, input: unknown, context: ToolContext): Promise<unknown>;
   decide(id: string, decision: ReviewDecision, options?: { deferRefund?: boolean }): Promise<Approval>;
@@ -33,7 +33,7 @@ interface Deps {
 }
 
 /** HTTP routes: agent tool calls (per-ticket credential) and reviewer decisions (reviewer credential). */
-export function createHttpHandler({ reviewerToken, tokenForTicket, execute, decide, listApprovals }: Deps) {
+export function createHttpHandler({ isReviewer, tokenForTicket, execute, decide, listApprovals }: Deps) {
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const tool = /^\/api\/tools\/([a-z_]+)$/.exec(url.pathname);
@@ -44,12 +44,10 @@ export function createHttpHandler({ reviewerToken, tokenForTicket, execute, deci
     let status = 200;
     try {
       const ticketId = String(req.headers['x-ticket-id'] ?? '');
-      if (
-        !secureEqual(
-          req.headers.authorization ?? '',
-          'Bearer ' + (tool ? tokenForTicket(ticketId) : reviewerToken),
-        )
-      ) {
+      const authorized = tool
+        ? secureEqual(req.headers.authorization ?? '', 'Bearer ' + tokenForTicket(ticketId))
+        : isReviewer(req);
+      if (!authorized) {
         fail(401, 'unauthorized', 'Valid credentials are required.');
       }
       if (tool && req.method === 'POST') {

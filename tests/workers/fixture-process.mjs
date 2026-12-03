@@ -1,7 +1,7 @@
 // Child process for crash tests and the benchmark. Only the gateway is substituted.
 import { once } from 'node:events';
 import { createTraceStore } from '../../src/telemetry.ts';
-import { createHelpdesk } from '../../src/helpdesk.ts';
+import { createHelpdesk } from '../helpers.mjs';
 import { runRefundWorker } from '../../src/refund-worker.ts';
 
 const { file, traceFile, providerUrl, leaseMs, pauseAt, pollMs } = JSON.parse(process.argv[2]);

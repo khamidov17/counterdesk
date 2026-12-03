@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createTraceStore } from '../../src/telemetry.ts';
-import { createHelpdesk } from '../../src/helpdesk.ts';
+import { createHelpdesk } from '../helpers.mjs';
 
 export async function until(check, timeoutMs = 10000) {
   const deadline = performance.now() + timeoutMs;
@@ -100,8 +100,8 @@ export async function withRefundFixture(
     };
   }
   const scope = { ticketId: 'T-1001' };
-  async function propose(reason) {
-    return (await desk.execute('request_refund', { orderId: 'O-1001', amountCents: 1, reason }, scope)).id;
+  async function propose(reason, amountCents = 1) {
+    return (await desk.execute('request_refund', { orderId: 'O-1001', amountCents, reason }, scope)).id;
   }
   async function approve(id, decision = 'approve') {
     const res = await fetch(base + '/api/approvals/' + id, {

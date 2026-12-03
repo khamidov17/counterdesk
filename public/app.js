@@ -318,13 +318,13 @@ function review(item, decision) {
     .filter(Boolean)
     .join(" · ");
   $("#review-error").hidden = true;
-  $("#credential").hidden = Boolean(state.reviewerToken);
-  $("#token").required = !state.reviewerToken;
+  $("#credential").hidden = Boolean(state.reviewerSession);
+  $("#token").required = !state.reviewerSession;
   $("#token").value = "";
   $("#confirm").textContent =
     processing ? "Resume worker retries" : decision === "deny" ? "Deny request" : "Approve action";
   $("#review-dialog").showModal();
-  (state.reviewerToken ? $("#cancel") : $("#token")).focus();
+  (state.reviewerSession ? $("#cancel") : $("#token")).focus();
 }
 function describeQueue(queue) {
   const age = queue.oldestAt == null ? "" : " · Oldest " + duration(Math.max(0, Date.now() - queue.oldestAt));
@@ -519,7 +519,7 @@ $("#review-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!reviewAction || $("#confirm").disabled) return;
   const { id, decision } = reviewAction;
-  const credential = state.reviewerToken || $("#token").value.trim();
+  const credential = state.reviewerSession ? "" : $("#token").value.trim();
   $("#confirm").disabled = true;
   $("#cancel").disabled = true;
   try {
@@ -527,7 +527,7 @@ $("#review-form").addEventListener("submit", async (event) => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer " + credential,
+        ...(credential && { Authorization: "Bearer " + credential }),
       },
       body: JSON.stringify({ decision }),
     });
@@ -551,3 +551,25 @@ refresh();
 setInterval(() => {
   if (!document.hidden && !busy && !reviewAction && (location.hash === "#approvals" || state.refundJobs?.length)) refresh();
 }, 2000);
+
+// Reviewer-only budget controls. The local demo session authenticates by cookie, other setups prompt for the token.
+async function adjustBudget(body) {
+  const credential = state.reviewerSession ? "" : (prompt("Reviewer token") || "").trim();
+  if (!state.reviewerSession && !credential) return;
+  try {
+    await json("/api/budget", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(credential && { Authorization: "Bearer " + credential }),
+      },
+      body: JSON.stringify({ ticketId: state.conversationId, ...body }),
+    });
+    alertMessage("");
+  } catch (error) {
+    alertMessage(error.message);
+  }
+  await refresh();
+}
+$("#budget-topup").addEventListener("click", () => adjustBudget({ action: "topup", amountUsd: 0.1 }));
+$("#budget-reset").addEventListener("click", () => adjustBudget({ action: "reset" }));

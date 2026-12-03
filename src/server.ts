@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createMcpClient, demoProvider, openAIProvider, runAgent, type Message } from './agent.ts';
+import { adjustBudget, parseBudgetAction } from './budget.ts';
 import { createHelpdesk, HelpdeskError } from './helpdesk.ts';
 import { runRefundWorker } from './refund-worker.ts';
 import { createTraceStore } from './telemetry.ts';
@@ -41,7 +42,11 @@ const traces = createTraceStore({
   file: join(directory, 'traces.sqlite'),
   endpoint: env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
 });
+// The credential-free demo has no typed token. The console proves itself with an httpOnly cookie that
+// script, /api/console and the model never see.
+const consoleSession = sandboxReviewer ? randomBytes(32).toString('hex') : undefined;
 const desk = createHelpdesk({
+  consoleSession,
   file: join(directory, 'helpdesk.sqlite'),
   agentToken,
   reviewerToken,
@@ -135,8 +140,27 @@ const server = createServer(async (req, res) => {
         spentUsd: ledger.get(ticketId),
         provider: provider.name,
         paymentMode: desk.paymentMode,
-        ...(sandboxReviewer && { reviewerToken }),
+        // Whether this browser may review without typing a token. The credential itself is never sent.
+        reviewerSession: desk.isReviewer(req),
       });
+    }
+    if (url.pathname === '/api/budget' && req.method === 'POST') {
+      if (!desk.isReviewer(req))
+        throw new HelpdeskError(401, 'unauthorized', 'Reviewer credentials are required.');
+      const body = await input(req);
+      const change =
+        body && typeof body === 'object' && !Array.isArray(body) ? parseBudgetAction(body) : undefined;
+      if (!change || typeof body.ticketId !== 'string' || !('ticketId' in body))
+        throw new HelpdeskError(
+          400,
+          'invalid_input',
+          'Supply ticketId and action reset, or topup with amountUsd 0-10.',
+        );
+      desk.getTicket(body.ticketId);
+      if (active.has(body.ticketId))
+        throw new HelpdeskError(409, 'turn_running', 'A turn is running for this ticket.');
+      const spent = adjustBudget(ledger, body.ticketId, change);
+      return json(res, 200, { ticketId: body.ticketId, budgetUsd, spentUsd: spent });
     }
     if (url.pathname === '/api/run' && req.method === 'POST') {
       const body = await input(req);
@@ -205,7 +229,10 @@ const server = createServer(async (req, res) => {
           : path.endsWith('.js')
             ? 'text/javascript'
             : 'image/svg+xml';
-      res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache' }).end(asset);
+      const headers: Record<string, string> = { 'Content-Type': mime, 'Cache-Control': 'no-cache' };
+      if (path === '/index.html' && consoleSession)
+        headers['Set-Cookie'] = `counterdesk_console=${consoleSession}; HttpOnly; SameSite=Strict; Path=/`;
+      res.writeHead(200, headers).end(asset);
       return;
     }
     json(res, 404, { error: { message: 'Route not found' } });

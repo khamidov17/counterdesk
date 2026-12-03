@@ -43,6 +43,7 @@ const desk = createHelpdesk({
 });
 try {
   const ctx = { ticketId: 'T-1001' };
+  await desk.execute('lookup_order', { orderId: 'O-1001' }, ctx);
   const approval = await desk.execute(
     'request_refund',
     { orderId: 'O-1001', amountCents: 1, reason: 'One-cent integration check' },

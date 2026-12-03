@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgent, createMcpClient } from '../../src/agent.ts';
-import { createHelpdesk } from '../../src/helpdesk.ts';
+import { createHelpdesk } from '../helpers.mjs';
 
 const mcpCli = fileURLToPath(new URL('../../packages/mcp/dist/cli.js', import.meta.url));
 export const ticketId = 'T-1001';
@@ -86,8 +86,13 @@ export async function withDesk(test) {
         desk = createHelpdesk(options);
       },
       mcp,
-      async call(name, args, key = randomUUID()) {
+      async callRaw(name, args, key = randomUUID()) {
         return (await mcp()).callTool(name, args, AbortSignal.timeout(5000), key);
+      },
+      // Reads the order first, as the agent does. Use callRaw to test the lookup rule itself.
+      async call(name, args, key = randomUUID()) {
+        if (name === 'request_refund') await h.callRaw('lookup_order', { orderId: args.orderId });
+        return h.callRaw(name, args, key);
       },
       async ask(message, extra = {}) {
         return runAgent({

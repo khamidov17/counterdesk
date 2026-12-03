@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createTraceStore } from '../src/telemetry.ts';
-import { createHelpdesk } from '../src/helpdesk.ts';
+import { createHelpdesk } from './helpers.mjs';
 
 for (const workerMode of ['embedded', 'external'])
   test(
@@ -68,7 +68,9 @@ for (const workerMode of ['embedded', 'external'])
           body: JSON.stringify(data),
         });
       const state = async () => (await fetch(origin + '/api/console')).json();
-      const { reviewerToken } = await state();
+      const session = (await fetch(origin + '/')).headers.getSetCookie()[0].split(';')[0];
+      const agent = { authorization: 'Bearer ' + env.HELPDESK_AGENT_TOKEN, 'x-ticket-id': 'T-1001' };
+      assert.equal((await post('/api/tools/lookup_order', { orderId: 'O-1001' }, agent)).status, 200);
       const res = await post(
         '/api/tools/request_refund',
         { orderId: 'O-1001', amountCents: 1, reason: 'sensitive-ticket-text' },
@@ -77,13 +79,7 @@ for (const workerMode of ['embedded', 'external'])
       assert.equal(res.status, 200);
       const { id } = await res.json();
       assert.equal(
-        (
-          await post(
-            '/api/approvals/' + id,
-            { decision: 'approve' },
-            { authorization: 'Bearer ' + reviewerToken },
-          )
-        ).status,
+        (await post('/api/approvals/' + id, { decision: 'approve' }, { cookie: session })).status,
         202,
       );
       if (workerMode === 'external') start('src/worker-main.ts');

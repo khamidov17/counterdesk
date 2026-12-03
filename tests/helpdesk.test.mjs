@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createHelpdesk, stripeTestGateway } from '../src/helpdesk.ts';
+import { stripeTestGateway } from '../src/helpdesk.ts';
+import { createHelpdesk } from './helpers.mjs';
 
 const settings = { file: ':memory:', agentToken: 'worker', reviewerToken: 'reviewer' };
 const scope = { ticketId: 'T-1001' };

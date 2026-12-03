@@ -50,7 +50,11 @@ test(
     const state = async () => (await fetch(base + '/api/console')).json();
     try {
       await start('external');
-      assert.equal((await fetch(base + '/')).status, 200);
+      const index = await fetch(base + '/');
+      assert.equal(index.status, 200);
+      const setCookie = index.headers.getSetCookie()[0];
+      assert.match(setCookie, /^counterdesk_console=[0-9a-f]{64}; HttpOnly; SameSite=Strict/);
+      const cookie = setCookie.split(';')[0];
       assert.equal((await post('/api/run', {}, { Origin: 'https://example.org' })).status, 403);
       const scopedHeaders = { Authorization: 'Bearer external-test-token', 'X-Ticket-Id': 'T-1001' };
       assert.equal((await post('/api/tools/lookup_order', { orderId: 'O-1001' }, scopedHeaders)).status, 200);
@@ -69,18 +73,29 @@ test(
       const run = await post('/api/run', { ticketId: 'T-1001', message: 'Please refund $7 on O-1001.' });
       assert.equal((await run.json()).status, 'approval_required');
       const before = await state();
+      // The reviewer credential never appears in a response body or reaches the browser's scripts.
+      assert.equal(before.reviewerSession, false);
+      assert.equal(
+        (await (await fetch(base + '/api/console', { headers: { Cookie: cookie } })).json()).reviewerSession,
+        true,
+      );
+      const everything = JSON.stringify(before);
+      assert.ok(!/reviewerToken/.test(everything));
       const approval = before.approvals[0];
       assert.equal(approval.amountCents, 700);
       const path = '/api/approvals/' + approval.id;
       assert.equal((await post(path, { decision: 'approve' })).status, 401);
-      const approved = await post(
-        path,
-        { decision: 'approve' },
-        { Authorization: 'Bearer ' + before.reviewerToken },
-      );
+      const approved = await post(path, { decision: 'approve' }, { Cookie: cookie });
       assert.equal(approved.status, 202);
       assert.equal((await approved.json()).status, 'processing');
       assert.equal((await state()).queue.outstanding, 1);
+      // Budget changes are reviewer-only. A reset restores the full budget for the ticket.
+      assert.equal((await post('/api/budget', { ticketId: 'T-1001', action: 'reset' })).status, 401);
+      const tooMuch = { ticketId: 'T-1001', action: 'topup', amountUsd: 99 };
+      assert.equal((await post('/api/budget', tooMuch, { Cookie: cookie })).status, 400);
+      const reset = await post('/api/budget', { ticketId: 'T-1001', action: 'reset' }, { Cookie: cookie });
+      assert.equal(reset.status, 200);
+      assert.equal((await reset.json()).spentUsd, 0);
       await stop();
       await start();
       let restored;
