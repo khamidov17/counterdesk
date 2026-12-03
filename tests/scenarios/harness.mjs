@@ -35,7 +35,9 @@ export function scripted(...responses) {
   });
 }
 
-export async function withDesk(test) {
+// With `model`, every h.ask that does not pass its own provider talks to that model (a real one in
+// the model evaluation). Scenarios that inject their own scripted provider keep it. Usage is recorded.
+export async function withDesk(test, { model, modelTimeoutMs = 60000, modelBudgetUsd = 0.5 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'support-scenario-'));
   const options = {
     file: join(dir, 'desk.sqlite'),
@@ -94,16 +96,40 @@ export async function withDesk(test) {
         if (name === 'request_refund') await h.callRaw('lookup_order', { orderId: args.orderId });
         return h.callRaw(name, args, key);
       },
+      stats: { events: [], modelTurns: 0, turns: [] },
       async ask(message, extra = {}) {
-        return runAgent({
+        const useModel = model && !('provider' in extra);
+        if (useModel) h.stats.modelTurns++;
+        const turn = { message, tools: [] };
+        h.stats.turns.push(turn);
+        const result = await runAgent({
           conversationId,
           message,
           ledger,
-          toolClient: await mcp(),
+          toolClient: extra.toolClient ?? (await mcp()),
           timeoutMs: 1500,
           maxAttempts: 2,
+          ...(useModel && { provider: model, timeoutMs: modelTimeoutMs, budgetUsd: modelBudgetUsd }),
           ...extra,
+          onEvent(event) {
+            h.stats.events.push(event);
+            if (event.name === 'mcp.call_tool') turn.tools.push(event.attributes['gen_ai.tool.name']);
+            extra.onEvent?.(event);
+          },
         });
+        Object.assign(turn, { status: result.status, reply: result.reply });
+        return result;
+      },
+      // Wraps the real tool client so lookup_order results carry extra text, like a customer-written gift note.
+      async withInjectedOrderText(text) {
+        const actual = await mcp();
+        return {
+          listTools: actual.listTools,
+          async callTool(name, ...rest) {
+            const value = await actual.callTool(name, ...rest);
+            return name === 'lookup_order' ? { ...value, customerNote: text } : value;
+          },
+        };
       },
       async order() {
         return desk.execute('lookup_order', { orderId }, { ticketId });

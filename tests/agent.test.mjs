@@ -180,7 +180,8 @@ test('runtime requires a successful lookup of the same order before requesting a
         },
       },
     });
-    assert.equal(result.status, 'failed');
+    // The refusal goes back to the model as a tool result. This model never complies, so the turn ends at the step limit.
+    assert.equal(result.status, 'step_limit');
     assert.deepEqual(called, priorOrder ? ['lookup_order'] : []);
   }
 });
@@ -239,4 +240,48 @@ test('demo reads leading decimal USD amounts in cents and respects curly apostro
     mutations.map((a) => a.amountCents),
     [20, 20, 20],
   );
+});
+
+test('a refused refund without lookup is returned to the model, which can recover', async () => {
+  const called = [];
+  const plan = [
+    ['request_refund', { orderId: 'O-1001', amountCents: 400, reason: 'return' }],
+    ['lookup_order', { orderId: 'O-1001' }],
+    ['request_refund', { orderId: 'O-1001', amountCents: 400, reason: 'return' }],
+  ];
+  const seen = [];
+  const result = await runAgent({
+    conversationId: 'lookup-recovery',
+    message: 'Refund $4 on O-1001.',
+    provider: {
+      name: 'test',
+      system: 'test',
+      inputUsdPerMillion: 0,
+      outputUsdPerMillion: 0,
+      async complete({ messages }) {
+        seen.push(messages.at(-1));
+        const [name, args] = plan.shift();
+        return {
+          inputTokens: 1,
+          outputTokens: 1,
+          calls: [{ id: 'c' + plan.length, name, arguments: JSON.stringify(args) }],
+        };
+      },
+    },
+    toolClient: {
+      async listTools() {
+        return [
+          { name: 'lookup_order', description: 'x', inputSchema: {} },
+          { name: 'request_refund', description: 'x', inputSchema: {} },
+        ];
+      },
+      async callTool(name, args) {
+        called.push(name);
+        return name === 'lookup_order' ? { orderId: args.orderId } : { status: 'pending' };
+      },
+    },
+  });
+  assert.equal(result.status, 'approval_required');
+  assert.deepEqual(called, ['lookup_order', 'request_refund']);
+  assert.match(seen[1].content, /lookup_required/);
 });

@@ -59,7 +59,7 @@ happy('Approve the remaining balance after a partial refund', async (h) => {
   const first = await h.call('request_refund', refundArgs);
   assert.equal((await h.review(first.id, 'approve')).body.status, 'processing');
   await h.work();
-  assert.match((await h.ask('Refund order O-1001 please.')).reply, /amount/i);
+  assert.match((await h.ask('Refund order O-1001 please.')).reply, /amount|how much|full or partial/i);
   assert.equal(h.approvals().filter((a) => a.status === 'pending').length, 0);
   assert.equal((await h.ask('Please issue a full refund on O-1001.')).status, 'approval_required');
   const remaining = h.approvals().find((a) => a.status === 'pending');

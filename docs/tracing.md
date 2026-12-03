@@ -1,35 +1,52 @@
-# Trace storage and OpenTelemetry
+# Tracing with OpenTelemetry
 
-Each conversation turn opens a trace. Model attempts, tool discovery, tool calls, and retry events become child spans under a common trace ID. Each human review, including resuming a blocked refund, records a separate trace for the same conversation. Each claimed refund job opens a **Refund worker attempt** trace with its approval ID, ticket, retry-window attempt number and lease expiry. The console reads the local SQLite trace records. It can display events without a collector or external credentials.
+Counterdesk uses the OpenTelemetry SDK (`@opentelemetry/sdk-trace-node`) with `service.name` set to `counterdesk`. Spans follow the [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/).
 
-Every completed event is written synchronously. Reopening the database preserves the events received before a crash. A trace that was interrupted can therefore have a running status and no end time. Token totals come from model response usage. Estimated USD cost uses the model rates configured for the run. Ambiguous requests can carry a separate reserved amount. The offline provider emits simulated usage.
+## What one trace contains
 
-A worker persists its claim before contacting the provider. Its next spans record the observed payment status and local settlement, retry, reconciliation or loss of the lease. A worker killed during payment can leave only the claim. On a trace list read or export pass after the lease expires and a five-second grace period elapses, the trace records an unconfirmed outcome. A replacement has its own trace with the same approval ID. The queue and order ledger are authoritative for the final financial outcome.
+A customer turn, the tool call it makes, the human review and the refund worker's payment attempts are **one trace**. The W3C `traceparent` travels with the work:
 
-## Export to a collector
-
-Set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces` before starting the console. The endpoint must accept OTLP/HTTP JSON. A minimal OpenTelemetry Collector configuration:
-
-```yaml
-receivers:
-  otlp:
-    protocols:
-      http:
-        endpoint: 127.0.0.1:4318
-exporters:
-  debug:
-    verbosity: detailed
-service:
-  pipelines:
-    traces:
-      receivers: [otlp]
-      exporters: [debug]
+```
+invoke_agent counterdesk-support                       console: one customer turn
+├── mcp.initialize
+├── mcp.list_tools
+├── chat {model}                                       gen_ai.operation.name=chat
+├── execute_tool lookup_order                          gen_ai.operation.name=execute_tool
+│   └── POST /api/tools/lookup_order                   helpdesk, via the MCP stdio hop
+├── chat {model}
+└── execute_tool request_refund
+    └── POST /api/tools/request_refund                 helpdesk, via the MCP stdio hop
+        ├── helpdesk.review approve                    the reviewer, hours later if need be
+        └── refund.attempt                             refund worker, any process
+            ├── refund.claim
+            ├── refund.provider
+            └── refund.settle
 ```
 
-Run `otelcol --config=collector.yaml`, start the app, and complete a support request. The collector's debug output includes the conversation ID, child span names, and usage attributes. The exporter uses the OpenTelemetry wire protocol directly. A transport smoke test with the upstream Collector v0.128.0 verified parentage, trace IDs, integer input tokens, and a double-valued USD cost.
+How the context moves:
 
-Each completed trace enters a SQLite outbox when an endpoint is configured. Delivery uses a five-second timeout. External workers journal to the same trace database. A console with an endpoint configured polls the export outbox each second. Export leases serialize sends for a trace. The next poll, explicit flush, or restart retries pending exports after transport failures. Delivery is at least once: a crash between the collector's acknowledgement and the local database update can cause duplicates with the same span IDs. A partial-success response terminates delivery and emits a warning about rejected spans.
+1. The agent puts the `execute_tool` span's `traceparent` into the MCP request's `_meta`.
+2. The MCP stdio server (`counterdesk-mcp`, no runtime dependencies) forwards a valid `traceparent` as an HTTP header to the helpdesk.
+3. The helpdesk starts a server span from that header and stores its `traceparent` on the approval it creates.
+4. The review and every worker attempt, in whichever process runs them, start their spans from the stored value. A refund approved a day later still joins the turn that asked for it.
 
-[OpenTelemetry Protocol specification](https://opentelemetry.io/docs/specs/otlp/)
+Model spans carry `gen_ai.operation.name`, `gen_ai.system` (`openai`, `anthropic`, `claude-cli`), `gen_ai.request.model`, `gen_ai.request.max_tokens`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons` and `gen_ai.response.model` when the provider reports it. Tool spans carry `gen_ai.tool.name`, `gen_ai.tool.call.id` and `gen_ai.tool.type`. Cost is a `support.cost_usd` attribute: the figure the provider reports (the claude CLI does) or token counts at the configured rates. Customer text and tool arguments are not recorded.
 
-To run the upstream interoperability check, set `OTELCOL_BIN` to an installed Collector executable and run `node --test tests/telemetry.test.mjs`. The test launches a real collector with a temporary configuration and verifies the decoded spans in its debug output.
+## Local trace explorer
+
+The console's trace explorer reads a SQLite file (`traces.sqlite` in the data directory). It is fed by an SDK span processor, so every span the SDK finishes appears there, with or without a collector. Console and worker processes write to the same file and the explorer groups spans by trace ID.
+
+A worker that dies after claiming a job never ends its `refund.attempt` span. The `refund.claim` span is written at once, so the claim survives. Once the lease and a five-second grace period pass, the explorer shows the attempt as `lease_expired` with an unconfirmed outcome. The queue and the order ledger remain the authority for the money.
+
+## Export to a collector and Jaeger
+
+```sh
+docker compose up -d            # OpenTelemetry Collector (4318) -> Jaeger (16686)
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm start
+```
+
+Open **http://localhost:16686**, choose the service `counterdesk` and find the trace. Set the same variable for `npm run worker` so external workers export their spans too. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` takes a full traces URL instead. The exporter is the SDK's OTLP/HTTP batch exporter: delivery is best effort and a collector outage drops spans, not refunds. [`deploy/otel-collector.yaml`](../deploy/otel-collector.yaml) is the collector configuration.
+
+![One refund request in Jaeger: model calls, MCP tool call, helpdesk, human review and worker attempt in one trace](jaeger-trace.png)
+
+To check interoperability with an upstream Collector binary, set `OTELCOL_BIN` and run `node --test tests/telemetry.test.mjs`. The test starts the Collector with a debug exporter and checks the decoded spans.

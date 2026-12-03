@@ -22,7 +22,9 @@
     "worker": "node --env-file-if-exists=.env src/worker-main.ts",
     "benchmark:refunds": "node scripts/benchmark-refunds.mjs",
     "lint": "eslint . && prettier --check .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "evaluate:model": "node scripts/evaluate-real-model.mjs",
+    "preevaluate:model": "npm run build"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
