@@ -83,6 +83,8 @@ export interface Approval {
   amountCents?: number;
   providerId?: string;
   startedAt?: number;
+  /** Trace context of the agent request that created this approval. Later steps continue that trace. */
+  traceparent?: string;
 }
 
 export interface RefundRequest {
@@ -112,6 +114,7 @@ export interface ReviewEvent {
   durationMs: number;
   ok: boolean;
   errorCode?: string;
+  traceparent?: string;
 }
 
 export interface RefundAttempt {
@@ -120,6 +123,7 @@ export interface RefundAttempt {
   attempt: number;
   leaseExpiresAt: number;
   startedAt: number;
+  traceparent?: string;
 }
 export interface RefundOutcome {
   status: 'approved' | 'failed' | 'retry_scheduled' | 'needs_attention' | 'fenced';
@@ -130,6 +134,8 @@ export interface RefundOutcome {
 export interface ToolContext {
   ticketId: string;
   idempotencyKey?: string;
+  /** W3C trace context of the caller, recorded with any approval this call creates. */
+  traceparent?: string;
 }
 export interface Order {
   orderId: string;

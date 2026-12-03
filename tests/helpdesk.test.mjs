@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { stripeTestGateway } from '../src/helpdesk.ts';
+import { initTelemetry } from '../src/otel.ts';
+import { createTraceStore } from '../src/telemetry.ts';
 import { createHelpdesk } from './helpers.mjs';
 
 const settings = { file: ':memory:', agentToken: 'worker', reviewerToken: 'reviewer' };
@@ -250,22 +252,31 @@ test('approved deletion removes the account and detaches retained ticket records
 });
 
 test('review tracing records settlement and sanitized failure metadata', async (t) => {
-  const events = [];
-  const desk = createHelpdesk({ ...settings, onReview: (e) => events.push(e) });
-  t.after(() => desk.close());
+  const traces = createTraceStore({ file: ':memory:' });
+  const telemetry = initTelemetry({ processors: [traces.processor] });
+  const desk = createHelpdesk({ ...settings, tracer: telemetry.tracer });
+  t.after(async () => {
+    desk.close();
+    await telemetry.shutdown();
+    traces.close();
+  });
   const approval = await desk.execute('request_refund', request, scope);
-  assert.equal(events.length, 0);
   await desk.decide(approval.id, 'deny');
   await assert.rejects(desk.decide(approval.id, 'approve'), { code: 'decision_conflict' });
+  const reviews = traces
+    .list()
+    .flatMap((trace) => trace.spans)
+    .filter((span) => span.name.startsWith('helpdesk.review'))
+    .sort((a, b) => a.startTime - b.startTime);
   assert.deepEqual(
-    events.map((e) => [e.action, e.decision, e.status, e.ok, e.errorCode]),
+    reviews.map((e) => [e.name, e.attributes['support.status'], e.status, e.attributes['error.type']]),
     [
-      ['refund', 'deny', 'denied', true, undefined],
-      ['refund', 'approve', 'denied', false, 'decision_conflict'],
+      ['helpdesk.review deny', 'denied', 'unset', undefined],
+      ['helpdesk.review approve', 'denied', 'error', 'decision_conflict'],
     ],
   );
-  assert.equal(events[0].approvalId, approval.id);
-  assert.equal(events[0].ticketId, scope.ticketId);
-  assert.ok(events[0].durationMs >= 0);
-  assert.ok(!JSON.stringify(events).includes(request.reason));
+  assert.equal(reviews[0].attributes['support.approval.id'], approval.id);
+  assert.equal(reviews[0].attributes['support.ticket.id'], scope.ticketId);
+  assert.ok(reviews[0].endTime >= reviews[0].startTime);
+  assert.ok(!JSON.stringify(reviews).includes(request.reason));
 });

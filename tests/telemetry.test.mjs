@@ -4,79 +4,127 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { contextFromTraceparent, contextOf, formatTraceparent, initTelemetry } from '../src/otel.ts';
 import { createTraceStore } from '../src/telemetry.ts';
 
-const sample = (name, attributes) => ({ name, startTime: Date.now(), endTime: Date.now(), attributes });
-
-test('completed spans and usage survive restarts, with per-conversation retrieval', async () => {
+test('SDK spans from separate processes share one trace in the explorer store and survive restarts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'support-traces-'));
   const file = join(dir, 'traces.sqlite');
   try {
     const first = createTraceStore({ file });
-    const trace = first.begin({ conversationId: 'a', ticketId: 'T-1001' });
-    trace.onEvent(
-      sample('gen_ai.chat', {
-        'gen_ai.usage.input_tokens': 9,
-        'gen_ai.usage.output_tokens': 3,
-        'support.cost_usd': 0.001,
-        'support.reserved_usd': 0.01,
-      }),
+    const a = initTelemetry({ processors: [first.processor] });
+    const root = a.tracer.startSpan('invoke_agent counterdesk-support', {
+      attributes: { 'support.conversation.id': 'a', 'support.ticket.id': 'T-1001' },
+    });
+    const chat = a.tracer.startSpan(
+      'chat haiku',
+      {
+        attributes: {
+          'gen_ai.operation.name': 'chat',
+          'gen_ai.usage.input_tokens': 9,
+          'gen_ai.usage.output_tokens': 3,
+          'support.cost_usd': 0.001,
+          'support.reserved_usd': 0.01,
+          'support.conversation.id': 'a',
+        },
+      },
+      contextOf(root),
     );
-    trace.onEvent(sample('mcp.call_tool', { 'gen_ai.tool.name': 'lookup_order' }));
-    assert.equal(first.get(trace.traceId).status, 'running');
-    assert.equal(first.get(trace.traceId).spans.length, 2);
-    const final = trace.end({ status: 'completed' });
-    assert.equal(trace.end({ status: 'failed' }).status, 'completed');
-    assert.throws(() => trace.onEvent(sample('late', {})));
-    assert.deepEqual(final.usage, { inputTokens: 9, outputTokens: 3, costUsd: 0.001, reservedUsd: 0.01 });
-    first.begin({ conversationId: 'b' }).end();
-    await first.close();
+    chat.end();
+    assert.equal(first.list('a')[0].status, 'running');
+    // A second "process" continues the trace from the traceparent alone.
+    const b = createTraceStore({ file });
+    const worker = initTelemetry({ processors: [b.processor], role: 'refund-worker' });
+    const parent = contextFromTraceparent(formatTraceparent(root.spanContext()));
+    worker.tracer
+      .startSpan('refund.attempt', { attributes: { 'support.conversation.id': 'a' } }, parent)
+      .end();
+    root.setAttribute('support.status', 'approval_required');
+    root.end();
+    const [record] = first.list('a');
+    assert.equal(record.traceId, root.spanContext().traceId);
+    assert.equal(record.status, 'approval_required');
+    assert.deepEqual(record.usage, { inputTokens: 9, outputTokens: 3, costUsd: 0.001, reservedUsd: 0.01 });
+    assert.deepEqual(record.spans.map((s) => s.name).sort(), [
+      'chat haiku',
+      'invoke_agent counterdesk-support',
+      'refund.attempt',
+    ]);
+    assert.equal(
+      record.spans.find((s) => s.name === 'refund.attempt').parentSpanId,
+      root.spanContext().spanId,
+    );
+    await a.shutdown();
+    await worker.shutdown();
+    first.close();
+    b.close();
 
     const reopened = createTraceStore({ file });
-    assert.deepEqual(reopened.list('a'), [final]);
-    assert.equal(reopened.list().length, 2);
+    assert.equal(reopened.list('a').length, 1);
+    assert.equal(reopened.list('other').length, 0);
     assert.equal(reopened.get('unknown'), undefined);
-    await reopened.close();
+    reopened.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('OTLP exports valid IDs, parentage, typed values, and retries unacknowledged batches', async (t) => {
-  let failure = true;
-  const payloads = [];
+test('OTLP export carries service.name, GenAI attributes, parentage and typed values', async (t) => {
+  const spans = [];
+  let resource;
   const receiver = createServer(async (req, res) => {
     assert.equal(req.url, '/v1/traces');
     assert.equal(req.headers['content-type'], 'application/json');
     let body = '';
     for await (const chunk of req) body += chunk;
-    payloads.push(JSON.parse(body));
-    res.writeHead(failure ? 503 : 200, { 'content-type': 'application/json' }).end('{}');
+    for (const r of JSON.parse(body).resourceSpans) {
+      resource = r.resource;
+      spans.push(...r.scopeSpans.flatMap((scope) => scope.spans));
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
   });
   await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => receiver.close(resolve)));
-  const endpoint = `http://127.0.0.1:${receiver.address().port}/v1/traces`;
-  const store = createTraceStore({ file: ':memory:', endpoint });
-  const trace = store.begin({ conversationId: 'export' });
-  trace.onEvent(sample('mcp.call_tool', { 'error.type': 'timeout', 'support.attempt': 2 }));
-  const saved = trace.end({ status: 'failed' });
-  await assert.rejects(store.flush(), /503/);
-  assert.equal(store.get(saved.traceId).spans.length, 1);
-  failure = false;
-  await store.flush();
-  const count = payloads.length;
-  await store.flush();
-  assert.equal(payloads.length, count);
-  const [root, child] = payloads.at(-1).resourceSpans[0].scopeSpans[0].spans;
-  assert.match(root.traceId, /^[0-9a-f]{32}$/);
-  assert.match(root.spanId, /^[0-9a-f]{16}$/);
-  assert.equal(child.traceId, root.traceId);
-  assert.equal(child.parentSpanId, root.spanId);
-  assert.equal(root.status.code, 2);
-  assert.equal(child.status.code, 2);
-  assert.equal(child.startTimeUnixNano, String(BigInt(saved.spans[0].startTime) * 1000000n));
-  assert.deepEqual(child.attributes.find((a) => a.key === 'support.attempt').value, { intValue: '2' });
-  await store.close();
+  const telemetry = initTelemetry({ endpoint: `http://127.0.0.1:${receiver.address().port}/v1/traces` });
+  const root = telemetry.tracer.startSpan('invoke_agent counterdesk-support');
+  const chat = telemetry.tracer.startSpan(
+    'chat claude-haiku-4-5',
+    {
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.system': 'anthropic',
+        'gen_ai.request.model': 'claude-haiku-4-5',
+        'gen_ai.usage.input_tokens': 120,
+        'gen_ai.response.finish_reasons': ['tool_use'],
+        'support.cost_usd': 0.0004,
+      },
+    },
+    contextOf(root),
+  );
+  chat.end();
+  root.end();
+  await telemetry.shutdown();
+  assert.equal(resource.attributes.find((a) => a.key === 'service.name').value.stringValue, 'counterdesk');
+  const sent = spans.find((s) => s.name === 'chat claude-haiku-4-5');
+  assert.match(sent.traceId, /^[0-9a-f]{32}$/);
+  assert.equal(sent.parentSpanId, spans.find((s) => s.name === 'invoke_agent counterdesk-support').spanId);
+  const value = (key) => sent.attributes.find((a) => a.key === key).value;
+  assert.deepEqual(value('gen_ai.usage.input_tokens'), { intValue: 120 });
+  assert.deepEqual(value('support.cost_usd'), { doubleValue: 0.0004 });
+  assert.deepEqual(value('gen_ai.system'), { stringValue: 'anthropic' });
+  assert.deepEqual(value('gen_ai.response.finish_reasons').arrayValue.values, [{ stringValue: 'tool_use' }]);
+});
+
+test('traceparent helpers round-trip and reject malformed headers', () => {
+  const header = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+  const context = contextFromTraceparent(header);
+  assert.ok(context);
+  const telemetry = initTelemetry({});
+  const span = telemetry.tracer.startSpan('x', {}, context);
+  assert.equal(span.spanContext().traceId, '4bf92f3577b34da6a3ce929d0e0e4736');
+  assert.equal(formatTraceparent(span.spanContext()).slice(0, 36), header.slice(0, 36));
+  for (const bad of [undefined, 'nope', '00-' + '0'.repeat(32) + '-00f067aa0ba902b7-01', header + '-extra'])
+    assert.equal(contextFromTraceparent(bad), undefined);
 });
 
 test(
@@ -136,15 +184,20 @@ service:
       assert.fail(`Missing collector output '${phrase}': ${log}`);
     }
     await waitFor('Everything is ready');
-    const store = createTraceStore({ file: ':memory:', endpoint: `http://127.0.0.1:${port}/v1/traces` });
-    const run = store.begin({ conversationId: 'collector-smoke-test', ticketId: 'T-1001' });
-    run.onEvent(sample('gen_ai.chat', { 'gen_ai.usage.input_tokens': 12, 'support.cost_usd': 0.001 }));
-    const record = run.end();
-    await store.close();
+    const telemetry = initTelemetry({ endpoint: `http://127.0.0.1:${port}/v1/traces` });
+    const root = telemetry.tracer.startSpan('invoke_agent counterdesk-support');
+    const chat = telemetry.tracer.startSpan(
+      'chat haiku',
+      { attributes: { 'gen_ai.usage.input_tokens': 12, 'support.cost_usd': 0.001 } },
+      contextOf(root),
+    );
+    chat.end();
+    root.end();
+    await telemetry.shutdown();
     await waitFor('Double(0.001)');
     assert.ok(log.includes('gen_ai.usage.input_tokens: Int(12)'));
-    assert.equal(log.split(record.traceId).length - 1, 2);
-    assert.ok(log.includes(record.rootSpanId));
-    assert.ok(log.includes(record.spans[0].spanId));
+    assert.ok(log.includes('service.name: Str(counterdesk)'));
+    assert.ok(log.includes(root.spanContext().traceId));
+    assert.ok(log.includes(chat.spanContext().spanId));
   },
 );

@@ -8,20 +8,26 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { initTelemetry } from '../src/otel.ts';
+import { traceRefundAttempt } from '../src/helpdesk-tracing.ts';
 import { createTraceStore } from '../src/telemetry.ts';
 import { createHelpdesk } from './helpers.mjs';
 
 for (const workerMode of ['embedded', 'external'])
   test(
-    workerMode + ' worker makes a correlated attempt visible through the console and its OTLP exporter',
+    workerMode + ' worker continues the request trace in the console and the OTLP collector',
     { timeout: 15000 },
     async (t) => {
       const dir = await mkdtemp(join(tmpdir(), 'counterdesk-external-trace-'));
       const batches = [];
+      const services = new Set();
       const collector = createServer(async (req, res) => {
         let body = '';
         for await (const chunk of req) body += chunk;
-        batches.push(JSON.parse(body).resourceSpans[0].scopeSpans[0].spans);
+        for (const resource of JSON.parse(body).resourceSpans) {
+          services.add(resource.resource.attributes.find((a) => a.key === 'service.name').value.stringValue);
+          batches.push(...resource.scopeSpans.flatMap((scope) => scope.spans));
+        }
         res.end('{}');
       });
       collector.listen(0, '127.0.0.1');
@@ -70,11 +76,14 @@ for (const workerMode of ['embedded', 'external'])
       const state = async () => (await fetch(origin + '/api/console')).json();
       const session = (await fetch(origin + '/')).headers.getSetCookie()[0].split(';')[0];
       const agent = { authorization: 'Bearer ' + env.HELPDESK_AGENT_TOKEN, 'x-ticket-id': 'T-1001' };
+      // A traceparent such as the one the agent forwards through MCP. The refund steps must join it.
+      const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+      const traceparent = '00-' + traceId + '-00f067aa0ba902b7-01';
       assert.equal((await post('/api/tools/lookup_order', { orderId: 'O-1001' }, agent)).status, 200);
       const res = await post(
         '/api/tools/request_refund',
         { orderId: 'O-1001', amountCents: 1, reason: 'sensitive-ticket-text' },
-        { authorization: 'Bearer ' + env.HELPDESK_AGENT_TOKEN, 'x-ticket-id': 'T-1001' },
+        { ...agent, traceparent },
       );
       assert.equal(res.status, 200);
       const { id } = await res.json();
@@ -83,63 +92,82 @@ for (const workerMode of ['embedded', 'external'])
         202,
       );
       if (workerMode === 'external') start('src/worker-main.ts');
-      let traces;
-      for (let i = 0; i < 200; i++) {
-        traces = (await state()).traces.filter((trace) => trace.name === 'Refund worker attempt');
+      let trace;
+      for (let i = 0; i < 300; i++) {
+        trace = (await state()).traces.find((t) => t.traceId === traceId);
         if (
-          traces[0]?.status === 'approved' &&
-          batches.some((batch) => batch[0].traceId === traces[0].traceId)
+          trace?.spans.some(
+            (s) => s.name === 'refund.attempt' && s.attributes['support.status'] === 'approved',
+          ) &&
+          batches.some((s) => s.traceId === traceId && s.name === 'refund.attempt')
         )
           break;
         await delay(30);
       }
-      assert.equal(traces.length, 1);
-      const [trace] = traces;
-      assert.equal(trace.ticketId, 'T-1001');
-      assert.equal(trace.status, 'approved');
-      assert.deepEqual(
-        trace.spans.map((s) => s.name),
-        ['refund.claim', 'refund.provider', 'refund.settle'],
+      assert.ok(trace, 'the trace is visible in the explorer');
+      const names = trace.spans.map((s) => s.name);
+      for (const expected of [
+        'POST /api/tools/request_refund',
+        'helpdesk.review approve',
+        'refund.attempt',
+        'refund.claim',
+        'refund.provider',
+        'refund.settle',
+      ])
+        assert.ok(names.includes(expected), expected + ' in ' + names);
+      const byName = (name) => trace.spans.find((s) => s.name === name);
+      // One trace, correct parentage: request -> review -> attempt -> claim/provider/settle.
+      assert.equal(byName('POST /api/tools/request_refund').parentSpanId, '00f067aa0ba902b7');
+      assert.equal(
+        byName('helpdesk.review approve').parentSpanId,
+        byName('POST /api/tools/request_refund').spanId,
       );
-      for (const span of trace.spans) {
-        assert.equal(span.attributes['support.approval.id'], id);
-        assert.equal(span.attributes['support.attempt'], 1);
-      }
-      assert.equal(trace.spans[1].attributes['support.provider.status'], 'succeeded');
-      const exports = batches.filter((batch) => batch[0].traceId === trace.traceId);
-      assert.equal(exports.length, 1);
-      assert.equal(exports[0].length, 4);
-      assert.ok(!JSON.stringify(exports).includes('sensitive-ticket-text'));
+      assert.equal(byName('refund.attempt').parentSpanId, byName('POST /api/tools/request_refund').spanId);
+      for (const name of ['refund.claim', 'refund.provider', 'refund.settle'])
+        assert.equal(byName(name).parentSpanId, byName('refund.attempt').spanId);
+      assert.equal(byName('refund.provider').attributes['support.provider.status'], 'succeeded');
+      const exported = batches.filter((s) => s.traceId === traceId);
+      assert.ok(exported.some((s) => s.name === 'refund.attempt'));
+      assert.ok(exported.some((s) => s.name === 'POST /api/tools/request_refund'));
+      assert.deepEqual([...services], ['counterdesk']);
+      assert.ok(!JSON.stringify([exported, trace]).includes('sensitive-ticket-text'));
     },
   );
+
+function telemetryFor(file) {
+  const traces = createTraceStore({ file });
+  return { traces, telemetry: initTelemetry({ processors: [traces.processor] }) };
+}
 
 test('an expired lease retains its durable claim after reopening the worker trace store', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'counterdesk-orphan-trace-'));
   const file = join(dir, 'traces.sqlite');
   const startedAt = Date.now() - 10000;
   try {
-    const writer = createTraceStore({ file, writerOnly: true });
-    writer.onRefundAttempt({
+    const writer = telemetryFor(file);
+    // The worker claims the job and is killed: the attempt span is never ended.
+    traceRefundAttempt(writer.telemetry.tracer, {
       ticketId: 'T-1001',
       approvalId: 'example',
       attempt: 3,
       startedAt,
       leaseExpiresAt: startedAt + 100,
     });
-    await writer.close();
+    await writer.telemetry.shutdown();
+    writer.traces.close();
     const reader = createTraceStore({ file });
     const [trace] = reader.list('T-1001');
     assert.equal(trace.status, 'lease_expired');
     assert.equal(trace.spans[0].attributes['support.approval.id'], 'example');
     assert.equal(trace.spans.at(-1).attributes['error.type'], 'outcome_unconfirmed');
-    await reader.close();
+    reader.close();
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
 });
 
 test('a failed gateway and a late receipt expose retry and fencing outcomes', async () => {
-  const traces = createTraceStore({ file: ':memory:' });
+  const { traces, telemetry } = telemetryFor(':memory:');
   let deliver;
   let fail = true;
   const desk = createHelpdesk({
@@ -147,7 +175,7 @@ test('a failed gateway and a late receipt expose retry and fencing outcomes', as
     agentToken: 'agent',
     reviewerToken: 'reviewer',
     leaseMs: 20,
-    onRefundAttempt: traces.onRefundAttempt,
+    tracer: telemetry.tracer,
     refundGateway: async () => {
       if (fail) throw new Error('secret provider payload');
       return new Promise((resolve) => {
@@ -182,43 +210,8 @@ test('a failed gateway and a late receipt expose retry and fencing outcomes', as
     assert.ok(!JSON.stringify(traces.list()).includes('secret provider payload'));
   } finally {
     desk.close();
-    await traces.close();
-  }
-});
-
-test('overlapping console exporters lease each pending record once', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'counterdesk-export-leases-'));
-  const file = join(dir, 'traces.sqlite');
-  const sent = [];
-  const collector = createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    sent.push(JSON.parse(body).resourceSpans[0].scopeSpans[0].spans[0].traceId);
-    await delay(50);
-    res.end('{}');
-  });
-  collector.listen(0, '127.0.0.1');
-  await once(collector, 'listening');
-  const endpoint = 'http://127.0.0.1:' + collector.address().port;
-  try {
-    const writer = createTraceStore({ file, writerOnly: true });
-    const trace = writer.begin({ conversationId: 'T-1001' });
-    trace.end();
-    await writer.close();
-    const one = createTraceStore({ file, endpoint }),
-      two = createTraceStore({ file, endpoint });
-    try {
-      await Promise.all([one.flush(), two.flush()]);
-      assert.deepEqual(sent, [trace.traceId]);
-    } finally {
-      await Promise.all([one.close(), two.close()]);
-    }
-  } finally {
-    const done = once(collector, 'close');
-    collector.close();
-    collector.closeAllConnections();
-    await done;
-    await rm(dir, { force: true, recursive: true });
+    await telemetry.shutdown();
+    traces.close();
   }
 });
 
@@ -229,14 +222,23 @@ test('trace failures at claim and settlement preserve committed refunds and boun
     throw new Error('sensitive-hook-error');
   };
   const warnings = t.mock.method(process, 'emitWarning', () => {});
+  const span = (name) => ({
+    spanContext: () => ({ traceId: '0'.repeat(31) + '1', spanId: '0'.repeat(15) + '1', traceFlags: 1 }),
+    setAttribute() {},
+    setStatus() {},
+    end: name === 'refund.settle' ? crash : () => {},
+  });
+  const tracer = {
+    startSpan(name) {
+      if (mode === 'start') crash();
+      return span(name);
+    },
+  };
   const desk = createHelpdesk({
     file: ':memory:',
     agentToken: 'agent',
     reviewerToken: 'reviewer',
-    onRefundAttempt() {
-      if (mode === 'start') crash();
-      return crash;
-    },
+    tracer,
     refundGateway: async ({ approvalId }) => {
       providerCalls++;
       return { id: 'receipt_' + approvalId, status: 'succeeded' };

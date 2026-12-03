@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { initTelemetry } from '../../src/otel.ts';
 import { createTraceStore } from '../../src/telemetry.ts';
 import { createHelpdesk } from '../helpers.mjs';
 
@@ -30,6 +31,7 @@ export async function withRefundFixture(
   const file = join(dir, 'desk.sqlite');
   const traceFile = join(dir, 'traces.sqlite');
   const traces = createTraceStore({ file: traceFile });
+  const telemetry = initTelemetry({ processors: [traces.processor] });
   const payments = new DatabaseSync(join(dir, 'provider.sqlite'));
   payments.exec(
     'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE receipts(id TEXT PRIMARY KEY,cents INTEGER,intent TEXT,requests INTEGER)',
@@ -59,7 +61,7 @@ export async function withRefundFixture(
   const providerUrl = await listen(provider);
   const desk = createHelpdesk({
     file,
-    onReview: traces.onReview,
+    tracer: telemetry.tracer,
     agentToken: 'fixture-agent',
     reviewerToken: 'fixture-reviewer',
     refundGateway: async () => {
@@ -156,7 +158,8 @@ export async function withRefundFixture(
       await closed;
     }
     desk.close();
-    await traces.close();
+    await telemetry.shutdown();
+    traces.close();
     db.close();
     payments.close();
     await rm(dir, { recursive: true, force: true });

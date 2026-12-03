@@ -80,6 +80,21 @@ test('official MCP client discovers tools and calls the helpdesk over stdio', as
   });
   assert.equal(invalid.isError, true);
   assert.equal(calls.length, 2);
+  // A W3C trace context in request _meta reaches the helpdesk as a traceparent header. Garbage is dropped.
+  const parent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+  await client.callTool({
+    name: 'lookup_order',
+    arguments: { orderId: 'O-1001' },
+    _meta: { traceparent: parent },
+  });
+  assert.equal(calls[2].headers.traceparent, parent);
+  await client.callTool({
+    name: 'lookup_order',
+    arguments: { orderId: 'O-1001' },
+    _meta: { traceparent: 'nope' },
+  });
+  assert.equal(calls[3].headers.traceparent, undefined);
+  assert.equal(calls[0].headers.traceparent, undefined);
   await assert.rejects(client.callTool({ name: 'approve', arguments: {} }), /Unknown tool/i);
 });
 

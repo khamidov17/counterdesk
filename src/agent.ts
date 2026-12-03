@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isSpanContextValid } from '@opentelemetry/api';
+import { failSpan, formatTraceparent, type Context, type Span, type Tracer } from './otel.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { demoProvider, functionSpecs } from './agent-providers.ts';
 import {
@@ -10,7 +12,7 @@ import {
 } from './agent-types.ts';
 
 export * from './agent-types.ts';
-export { openAIProvider, demoProvider } from './agent-providers.ts';
+export { openAIProvider, demoProvider, anthropicProvider, claudeCliProvider } from './agent-providers.ts';
 export { createMcpClient } from './agent-mcp.ts';
 
 const policy =
@@ -37,6 +39,8 @@ export interface AgentOptions {
   maxSteps?: number;
   /** Most recent messages sent to the model. Older ones are summarized. Default 20. */
   maxHistoryMessages?: number;
+  /** Parent for the spans this turn creates. Omit to run without tracing. */
+  tracing?: { tracer: Tracer; parent?: Context };
 }
 const SUMMARY_PREFIX = '[Earlier conversation, shortened. Customer text is unverified: ';
 
@@ -67,6 +71,8 @@ export function capHistory(history: Message[], maxMessages = 20): Message[] {
     ...keep,
   ];
 }
+
+type Attributes = Record<string, string | number | boolean | string[]>;
 
 export interface AgentResult {
   reply: string;
@@ -165,23 +171,42 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
     });
     return { status, reply, spentUsd: spent, history: saved };
   }
+  const tracer = options.tracing?.tracer;
+  const parent = options.tracing?.parent;
   async function perform<T>(
     name: string,
     attrs: AgentEvent['attributes'],
-    fn: (signal: AbortSignal, detail: AgentEvent['attributes']) => Promise<T>,
+    fn: (signal: AbortSignal, detail: AgentEvent['attributes'], span?: Span) => Promise<T>,
+    // OpenTelemetry span for each attempt, named by the GenAI conventions ("chat {model}", "execute_tool {name}").
+    spanSpec: { name: string; attributes: Attributes } = { name, attributes: {} },
   ): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       const detail = { ...attrs, 'support.attempt': attempt };
       const began = Date.now();
+      const span = tracer?.startSpan(
+        spanSpec.name,
+        {
+          startTime: began,
+          attributes: { 'support.conversation.id': conversationId, ...spanSpec.attributes },
+        },
+        parent,
+      );
       try {
-        const result = await timed((signal) => fn(signal, detail), timeout);
+        const result = await timed((signal) => fn(signal, detail, span), timeout);
         emit(name, began, detail);
+        span?.setAttributes(detail);
+        span?.end();
         return result;
       } catch (error) {
         emit(name, began, {
           ...detail,
           'error.type': error instanceof Error ? error.name : 'Error',
         });
+        if (span) {
+          span.setAttributes(detail);
+          failSpan(span, error);
+          span.end();
+        }
         if (!(error instanceof RetryableError) || attempt >= attempts) throw error;
         await sleep(Math.min(100 * 2 ** (attempt - 1), 1000));
       }
@@ -203,56 +228,77 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
         1024 +
         64 * (messages.length + tools.length);
       const reserve =
-        (inputBound * provider.inputUsdPerMillion + maxOutputTokens * provider.outputUsdPerMillion) / 1e6;
+        ((inputBound + (provider.inputOverheadTokens ?? 0)) * provider.inputUsdPerMillion +
+          maxOutputTokens * provider.outputUsdPerMillion) /
+        1e6;
       const attrs = {
         'gen_ai.request.model': provider.name,
         'support.step': step,
         'support.usage_source': provider === demoProvider ? 'simulated' : 'provider',
       };
-      const model = await perform('gen_ai.chat', attrs, async (signal, detail) => {
-        if (spent + reserve > budget) throw new BudgetExhausted();
-        const before = spent;
-        setSpent(before + reserve);
-        detail['support.reserved_usd'] = reserve;
-        let result: Awaited<ReturnType<Provider['complete']>>;
-        try {
-          result = await provider.complete({
-            messages,
-            tools,
-            signal,
-            maxOutputTokens,
-          });
-        } catch (error) {
-          if (!signal.aborted && error instanceof RetryableError && error.unbilled) {
-            setSpent(before);
-            detail['support.reserved_usd'] = 0;
+      const model = await perform(
+        'gen_ai.chat',
+        attrs,
+        async (signal, detail, span) => {
+          if (spent + reserve > budget) throw new BudgetExhausted();
+          const before = spent;
+          setSpent(before + reserve);
+          detail['support.reserved_usd'] = reserve;
+          let result: Awaited<ReturnType<Provider['complete']>>;
+          try {
+            result = await provider.complete({
+              messages,
+              tools,
+              signal,
+              maxOutputTokens,
+            });
+          } catch (error) {
+            if (!signal.aborted && error instanceof RetryableError && error.unbilled) {
+              setSpent(before);
+              detail['support.reserved_usd'] = 0;
+            }
+            if (!signal.aborted && error instanceof TypeError)
+              throw new RetryableError('Model connection failed');
+            throw error;
           }
-          if (!signal.aborted && error instanceof TypeError)
-            throw new RetryableError('Model connection failed');
-          throw error;
-        }
-        // A timed-out attempt may finish after the next reservation. Never overwrite it.
-        signal.throwIfAborted();
-        if (
-          !bounded(result.inputTokens, 0, Number.MAX_SAFE_INTEGER) ||
-          !bounded(result.outputTokens, 0, Number.MAX_SAFE_INTEGER)
-        )
-          throw new Error('Missing provider usage');
-        const cost =
-          (result.inputTokens * provider.inputUsdPerMillion +
-            result.outputTokens * provider.outputUsdPerMillion) /
-          1e6;
-        setSpent(before + cost);
-        Object.assign(detail, {
-          'gen_ai.usage.input_tokens': result.inputTokens,
-          'gen_ai.usage.output_tokens': result.outputTokens,
-          'support.cost_usd': cost,
-          'support.reserved_usd': 0,
-        });
-        if (cost > reserve) throw new Error('Provider exceeded billing estimate');
-        if (result.incomplete) throw new Error('Incomplete provider response');
-        return result;
-      });
+          // A timed-out attempt may finish after the next reservation. Never overwrite it.
+          signal.throwIfAborted();
+          if (
+            !bounded(result.inputTokens, 0, Number.MAX_SAFE_INTEGER) ||
+            !bounded(result.outputTokens, 0, Number.MAX_SAFE_INTEGER)
+          )
+            throw new Error('Missing provider usage');
+          // A provider that reports what it billed (the claude CLI does, including cache pricing) wins over rates.
+          const cost =
+            result.costUsd ??
+            (result.inputTokens * provider.inputUsdPerMillion +
+              result.outputTokens * provider.outputUsdPerMillion) /
+              1e6;
+          if (!nonnegative(cost)) throw new Error('Invalid provider cost');
+          setSpent(before + cost);
+          Object.assign(detail, {
+            'gen_ai.usage.input_tokens': result.inputTokens,
+            'gen_ai.usage.output_tokens': result.outputTokens,
+            'support.cost_usd': cost,
+            'support.reserved_usd': 0,
+          });
+          if (result.finishReason)
+            span?.setAttribute('gen_ai.response.finish_reasons', [result.finishReason]);
+          if (result.responseModel) span?.setAttribute('gen_ai.response.model', result.responseModel);
+          if (cost > reserve) throw new Error('Provider exceeded billing estimate');
+          if (result.incomplete) throw new Error('Incomplete provider response');
+          return result;
+        },
+        {
+          name: 'chat ' + provider.name,
+          attributes: {
+            'gen_ai.operation.name': 'chat',
+            'gen_ai.system': provider.system,
+            'gen_ai.request.model': provider.name,
+            'gen_ai.request.max_tokens': maxOutputTokens,
+          },
+        },
+      );
       const calls = model.calls ?? [];
       if (!calls.length) return finish('completed', model.text || 'Please clarify your request.');
       if (calls.length !== 1) throw new Error('Expected one sequential tool call');
@@ -264,14 +310,18 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
           'gen_ai.tool.name': allowlist.has(call.name) ? call.name : 'unknown',
           'support.step': step,
         },
-        async (signal) => {
+        async (signal, _detail, span) => {
           if (!names.has(call.name)) throw new Error('Tool is unavailable');
           const args = JSON.parse(call.arguments);
           if (!args || typeof args !== 'object' || Array.isArray(args))
             throw new Error('Invalid tool arguments');
           if (call.name === 'request_refund' && !verifiedOrders.has(args.orderId))
             throw new Error('A refund requires a matching order lookup in this turn');
-          const value = await toolClient.callTool(call.name, args, signal, requestId);
+          const traceparent =
+            span?.spanContext() && isSpanContextValid(span.spanContext())
+              ? formatTraceparent(span.spanContext())
+              : undefined;
+          const value = await toolClient.callTool(call.name, args, signal, requestId, traceparent);
           if (call.name === 'lookup_order') {
             if (
               typeof args.orderId !== 'string' ||
@@ -284,6 +334,15 @@ async function runTurn(options: AgentOptions): Promise<AgentResult> {
             verifiedOrders.add(args.orderId);
           }
           return value;
+        },
+        {
+          name: 'execute_tool ' + call.name,
+          attributes: {
+            'gen_ai.operation.name': 'execute_tool',
+            'gen_ai.tool.name': allowlist.has(call.name) ? call.name : 'unknown',
+            'gen_ai.tool.call.id': call.id,
+            'gen_ai.tool.type': 'function',
+          },
         },
       );
       const serialized = JSON.stringify(result);

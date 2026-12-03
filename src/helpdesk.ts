@@ -19,6 +19,8 @@ import type {
 } from './helpdesk-domain.ts';
 import { createHttpHandler, secureEqual } from './helpdesk-http.ts';
 import { createRefundProcessor } from './refund-processor.ts';
+import { traceRefundAttempt, traceReview } from './helpdesk-tracing.ts';
+import type { Tracer } from './otel.ts';
 import { createRefundQueue, DEFAULT_LEASE_MS } from './refund-queue.ts';
 import { stripeTestGateway } from './stripe-adapter.ts';
 
@@ -34,8 +36,8 @@ export type {
 };
 
 interface Options {
-  onRefundAttempt?: (attempt: RefundAttempt) => (outcome: RefundOutcome) => void;
-  onReview?: (event: ReviewEvent) => void;
+  /** Records spans for tool calls, reviews and refund attempts. Omit to run untraced. */
+  tracer?: Tracer;
   file: string;
   agentToken: string;
   agentTicketId?: string;
@@ -180,7 +182,7 @@ export function createHelpdesk(options: Options) {
   function note(ticket: string, body: string) {
     db.prepare('INSERT INTO notes(ticket,body) VALUES(?,?)').run(ticket, body);
   }
-  function act(action: Action, ticket: string) {
+  function act(action: Action, ticket: string, traceparent?: string) {
     const customer = ticketRow(ticket);
     if (action.name === 'lookup_order') {
       const order = lookup(action.orderId, ticket);
@@ -202,6 +204,7 @@ export function createHelpdesk(options: Options) {
       status: 'pending',
       createdAt: new Date().toISOString(),
       reason: action.reason,
+      ...(traceparent && { traceparent }),
     };
     if (action.name === 'request_refund') {
       const order = lookup(action.orderId, ticket);
@@ -237,7 +240,7 @@ export function createHelpdesk(options: Options) {
       return fail(400, 'invalid_input', 'Invalid idempotency key.');
     }
     return tx(() => {
-      if (!key || action.name === 'lookup_order') return act(action, ticketId);
+      if (!key || action.name === 'lookup_order') return act(action, ticketId, context.traceparent);
       const encoded = JSON.stringify(action);
       const replay = db.prepare('SELECT * FROM responses WHERE ticket=? AND key=?').get(ticketId, key);
       if (replay) {
@@ -246,7 +249,7 @@ export function createHelpdesk(options: Options) {
         const saved = JSON.parse(String(replay.data));
         return saved.id ? getApproval(saved.id) : saved;
       }
-      const result = act(action, ticketId);
+      const result = act(action, ticketId, context.traceparent);
       db.prepare('INSERT INTO responses VALUES(?,?,?,?)').run(ticketId, key, encoded, JSON.stringify(result));
       return result;
     });
@@ -307,7 +310,7 @@ export function createHelpdesk(options: Options) {
     gateway,
     paymentIntent: options.stripePaymentIntent,
     leaseMs,
-    onRefundAttempt: options.onRefundAttempt,
+    onRefundAttempt: options.tracer ? (attempt) => traceRefundAttempt(options.tracer!, attempt) : undefined,
     tx,
     getApproval,
     save,
@@ -340,17 +343,19 @@ export function createHelpdesk(options: Options) {
       throw error;
     } finally {
       try {
-        options.onReview?.({
-          approvalId: before.id,
-          ticketId: before.ticketId,
-          action: before.kind,
-          decision,
-          status: latest.status,
-          startedAt,
-          durationMs: Date.now() - startedAt,
-          ok: !errorCode && latest.status !== 'failed',
-          ...(errorCode ? { errorCode } : {}),
-        });
+        if (options.tracer)
+          traceReview(options.tracer, {
+            approvalId: before.id,
+            ticketId: before.ticketId,
+            action: before.kind,
+            decision,
+            status: latest.status,
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            ok: !errorCode && latest.status !== 'failed',
+            traceparent: before.traceparent,
+            ...(errorCode ? { errorCode } : {}),
+          });
       } catch {
         // Telemetry failures must not change a committed review decision.
       }
@@ -365,6 +370,7 @@ export function createHelpdesk(options: Options) {
   }
   const handle = createHttpHandler({
     isReviewer,
+    tracer: options.tracer,
     tokenForTicket,
     execute,
     decide,

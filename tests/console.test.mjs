@@ -107,7 +107,13 @@ test(
       assert.equal(restored.approvals[0].status, 'approved');
       assert.equal(restored.messages.length, 2);
       assert.ok(restored.ticket.notes.length > 0);
-      assert.ok(restored.traces.some((t) => t.name === 'Human review'));
+      assert.ok(restored.traces.some((t) => t.spans.some((s) => s.name === 'helpdesk.review approve')));
+      // The agent turn, tool call, review and worker attempt are one trace.
+      const turn = restored.traces.find(
+        (t) =>
+          t.name === 'invoke_agent counterdesk-support' && t.spans.some((s) => s.name === 'refund.attempt'),
+      );
+      assert.ok(turn, 'refund steps continue the agent trace');
       assert.ok(
         restored.traces.some(
           (t) => t.usage.inputTokens > 0 && t.spans.some((s) => s.name === 'mcp.initialize'),

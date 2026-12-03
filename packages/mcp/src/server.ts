@@ -49,6 +49,9 @@ async function readJson(response: Response) {
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
+// W3C Trace Context. The server does not create spans (it has no runtime dependencies). It forwards the
+// caller's context so the helpdesk's spans join the agent's trace.
+const TRACEPARENT = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
 async function call(config: Config, name: string, args: unknown, meta: unknown) {
   const key =
     isObject(meta) && meta['support-agent/idempotencyKey'] !== undefined
@@ -56,6 +59,8 @@ async function call(config: Config, name: string, args: unknown, meta: unknown) 
       : randomUUID();
   if (typeof key !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(key))
     return toolError('invalid_request', 'Invalid idempotency key.', 400);
+  const parent = isObject(meta) ? meta.traceparent : undefined;
+  const traceparent = typeof parent === 'string' && TRACEPARENT.test(parent) ? parent : undefined;
   const signal = AbortSignal.timeout(config.timeout);
   try {
     const response = await fetch(new URL('/api/tools/' + name, config.url), {
@@ -67,6 +72,7 @@ async function call(config: Config, name: string, args: unknown, meta: unknown) 
         authorization: 'Bearer ' + config.token,
         'x-ticket-id': config.ticket,
         'idempotency-key': key,
+        ...(traceparent && { traceparent }),
       },
       body: JSON.stringify(args),
     });

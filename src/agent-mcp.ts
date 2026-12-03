@@ -113,13 +113,13 @@ export async function createMcpClient(options: ClientOptions = {}): Promise<Tool
       if (!Array.isArray(response?.tools)) throw new Error('Invalid tool catalog');
       return response.tools as Tool[];
     },
-    async callTool(name, args, signal, requestId) {
+    async callTool(name, args, signal, requestId, traceparent) {
       const response = await request(
         'tools/call',
         {
           name,
           arguments: args,
-          _meta: { 'support-agent/idempotencyKey': requestId },
+          _meta: { 'support-agent/idempotencyKey': requestId, ...(traceparent && { traceparent }) },
         },
         signal,
       );

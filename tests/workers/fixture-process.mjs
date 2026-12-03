@@ -1,5 +1,6 @@
 // Child process for crash tests and the benchmark. Only the gateway is substituted.
 import { once } from 'node:events';
+import { initTelemetry } from '../../src/otel.ts';
 import { createTraceStore } from '../../src/telemetry.ts';
 import { createHelpdesk } from '../helpers.mjs';
 import { runRefundWorker } from '../../src/refund-worker.ts';
@@ -11,9 +12,10 @@ async function checkpoint(stage) {
   process.send(stage);
   await resumed;
 }
-const traces = createTraceStore({ file: traceFile, writerOnly: true });
+const traces = createTraceStore({ file: traceFile });
+const telemetry = initTelemetry({ processors: [traces.processor] });
 const desk = createHelpdesk({
-  onRefundAttempt: traces.onRefundAttempt,
+  tracer: telemetry.tracer,
   file,
   leaseMs,
   agentToken: 'fixture-agent',
@@ -45,6 +47,7 @@ try {
   await runRefundWorker(processOne, stop.signal, pollMs);
 } finally {
   desk.close();
-  await traces.close();
+  await telemetry.shutdown();
+  traces.close();
   process.disconnect();
 }

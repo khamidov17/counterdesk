@@ -107,6 +107,7 @@ export function createRefundProcessor({
       onRefundAttempt?.({
         ticketId: approval.ticketId,
         approvalId: id,
+        traceparent: approval.traceparent,
         attempt: lease.attempt,
         startedAt,
         leaseExpiresAt: startedAt + leaseMs,

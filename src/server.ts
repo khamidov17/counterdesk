@@ -3,27 +3,18 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createMcpClient, demoProvider, openAIProvider, runAgent, type Message } from './agent.ts';
+import { createMcpClient, runAgent, type Message } from './agent.ts';
 import { adjustBudget, parseBudgetAction } from './budget.ts';
 import { createHelpdesk, HelpdeskError } from './helpdesk.ts';
 import { runRefundWorker } from './refund-worker.ts';
+import { contextOf, failSpan, initTelemetry, SpanKind } from './otel.ts';
+import { providerFromEnv } from './provider-env.ts';
 import { createTraceStore } from './telemetry.ts';
 
 const env = process.env;
 const port = Number(env.PORT ?? 4317);
 const mode = env.AGENT_PROVIDER ?? 'demo';
-if (!['openai', 'demo'].includes(mode)) throw new Error('AGENT_PROVIDER must be demo or openai');
-const provider =
-  mode === 'demo'
-    ? demoProvider
-    : openAIProvider({
-        apiKey: env.OPENAI_API_KEY ?? '',
-        model: env.OPENAI_MODEL,
-        inputUsdPerMillion:
-          env.INPUT_USD_PER_MILLION === undefined ? undefined : Number(env.INPUT_USD_PER_MILLION),
-        outputUsdPerMillion:
-          env.OUTPUT_USD_PER_MILLION === undefined ? undefined : Number(env.OUTPUT_USD_PER_MILLION),
-      });
+const provider = providerFromEnv(env);
 const budgetUsd = Number(env.CONVERSATION_BUDGET_USD ?? 0.1);
 if (
   ![budgetUsd, provider.inputUsdPerMillion, provider.outputUsdPerMillion].every(
@@ -38,10 +29,15 @@ const agentToken = env.HELPDESK_AGENT_TOKEN || secret();
 const reviewerToken = env.REVIEWER_TOKEN || secret();
 const directory = resolve(env.DATA_DIR ?? '.data');
 mkdirSync(directory, { recursive: true, mode: 0o700 });
-const traces = createTraceStore({
-  file: join(directory, 'traces.sqlite'),
-  endpoint: env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+// Spans from the console and from refund workers land in one SQLite file for the trace explorer.
+// With an OTLP endpoint set, the same spans also go to a collector (Jaeger, Tempo, ...).
+const traces = createTraceStore({ file: join(directory, 'traces.sqlite') });
+const telemetry = initTelemetry({
+  processors: [traces.processor],
+  endpoint: collectorEndpoint(env),
+  role: 'console',
 });
+const tracer = telemetry.tracer;
 // The credential-free demo has no typed token. The console proves itself with an httpOnly cookie that
 // script, /api/console and the model never see.
 const consoleSession = sandboxReviewer ? randomBytes(32).toString('hex') : undefined;
@@ -53,8 +49,7 @@ const desk = createHelpdesk({
   agentTicketId: env.HELPDESK_TICKET_ID,
   stripeTestKey: env.STRIPE_SECRET_KEY,
   stripePaymentIntent: env.STRIPE_PAYMENT_INTENT,
-  onRefundAttempt: traces.onRefundAttempt,
-  onReview: traces.onReview,
+  tracer,
 });
 const workerMode = env.REFUND_WORKER_MODE ?? 'embedded';
 if (!['embedded', 'external'].includes(workerMode)) throw new Error('Invalid REFUND_WORKER_MODE');
@@ -183,7 +178,18 @@ const server = createServer(async (req, res) => {
       let client: Awaited<ReturnType<typeof createMcpClient>> | undefined;
       try {
         db.prepare('INSERT OR IGNORE INTO conversations(id) VALUES(?)').run(ticketId);
-        const trace = traces.begin({ conversationId: ticketId, ticketId, name: 'Agent turn' });
+        const turn = tracer.startSpan('invoke_agent counterdesk-support', {
+          kind: SpanKind.INTERNAL,
+          attributes: {
+            'gen_ai.operation.name': 'invoke_agent',
+            'gen_ai.agent.name': 'counterdesk-support',
+            'gen_ai.system': provider.system,
+            'gen_ai.request.model': provider.name,
+            'support.ticket.id': ticketId,
+            'support.conversation.id': ticketId,
+          },
+        });
+        const parent = contextOf(turn);
         try {
           const started = Date.now();
           client = await createMcpClient({
@@ -193,7 +199,13 @@ const server = createServer(async (req, res) => {
               HELPDESK_TICKET_ID: ticketId,
             },
           });
-          trace.onEvent({ name: 'mcp.initialize', startTime: started, endTime: Date.now(), attributes: {} });
+          tracer
+            .startSpan(
+              'mcp.initialize',
+              { startTime: started, attributes: { 'support.conversation.id': ticketId } },
+              parent,
+            )
+            .end();
           const result = await runAgent({
             conversationId: ticketId,
             message,
@@ -202,16 +214,24 @@ const server = createServer(async (req, res) => {
             provider,
             budgetUsd,
             ledger,
-            onEvent: trace.onEvent,
+            tracing: { tracer, parent },
           });
           db.prepare('UPDATE conversations SET history=? WHERE id=?').run(
             JSON.stringify(result.history),
             ticketId,
           );
-          trace.end({ status: result.status });
-          return json(res, 200, { reply: result.reply, status: result.status, traceId: trace.traceId });
+          turn.setAttribute('support.status', result.status);
+          turn.setAttribute('support.balance_usd', result.spentUsd);
+          turn.end();
+          return json(res, 200, {
+            reply: result.reply,
+            status: result.status,
+            traceId: turn.spanContext().traceId,
+          });
         } catch (error) {
-          trace.end({ status: 'failed' });
+          turn.setAttribute('support.status', 'failed');
+          failSpan(turn, error);
+          turn.end();
           throw error;
         }
       } finally {
@@ -253,7 +273,8 @@ function stop() {
   server.close(async () => {
     await worker;
     try {
-      await traces.close();
+      await telemetry.shutdown();
+      traces.close();
     } finally {
       desk.close();
       db.close();
@@ -262,3 +283,9 @@ function stop() {
 }
 process.once('SIGTERM', stop);
 process.once('SIGINT', stop);
+
+function collectorEndpoint(vars: NodeJS.ProcessEnv): string | undefined {
+  if (vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) return vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
+  const base = vars.OTEL_EXPORTER_OTLP_ENDPOINT;
+  return base ? base.replace(/\/$/, '') + '/v1/traces' : undefined;
+}

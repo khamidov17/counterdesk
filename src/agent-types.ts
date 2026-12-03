@@ -11,6 +11,8 @@ export interface ToolClient {
     args: Record<string, unknown>,
     signal: AbortSignal,
     requestId: string,
+    /** W3C traceparent of the calling span, forwarded so the tool's work joins the same trace. */
+    traceparent?: string,
   ): Promise<unknown>;
 }
 
@@ -41,13 +43,23 @@ export interface ModelRequest {
 }
 
 export interface Provider {
+  /** Model name, used for gen_ai.request.model and the "chat {model}" span name. */
   name: string;
+  /** Provider identifier for gen_ai.system, e.g. openai, anthropic, claude-cli. */
+  system: string;
+  /** Fixed prompt tokens the provider adds on its own (for example a CLI's built-in context). Reserved up front. */
+  inputOverheadTokens?: number;
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
   complete(request: ModelRequest): Promise<{
     text?: string;
     calls?: ToolCall[];
     incomplete?: boolean;
+    /** The provider's own stop reason, recorded as gen_ai.response.finish_reasons. */
+    finishReason?: string;
+    /** Cost the provider itself reports, in USD. Overrides the configured token rates. */
+    costUsd?: number;
+    responseModel?: string;
     inputTokens: number;
     outputTokens: number;
   }>;
