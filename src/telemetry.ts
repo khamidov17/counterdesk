@@ -176,7 +176,9 @@ export function createTraceStore({ file }: { file: string }) {
     const rows =
       conversationId === undefined
         ? db
-            .prepare('SELECT trace_id FROM spans GROUP BY trace_id ORDER BY min(started) DESC, max(seq) DESC LIMIT 100')
+            .prepare(
+              'SELECT trace_id FROM spans GROUP BY trace_id ORDER BY min(started) DESC, max(seq) DESC LIMIT 100',
+            )
             .all()
         : db
             .prepare(
