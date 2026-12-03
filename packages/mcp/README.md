@@ -2,6 +2,32 @@
 
 Connect an MCP client to the Counterdesk helpdesk API. Each server process operates on one ticket chosen by its host. Refund and account deletion tools create requests that a human reviews in the helpdesk.
 
+## Quick start with npx
+
+```sh
+npx -y counterdesk-mcp
+```
+
+The server speaks MCP over stdio, so you normally let your MCP host launch it. For Claude Desktop, Claude Code or any stdio client:
+
+```json
+{
+  "mcpServers": {
+    "counterdesk": {
+      "command": "npx",
+      "args": ["-y", "counterdesk-mcp"],
+      "env": {
+        "HELPDESK_BASE_URL": "http://127.0.0.1:4317",
+        "HELPDESK_TICKET_ID": "T-1001",
+        "HELPDESK_AGENT_TOKEN": "replace-with-your-agent-token"
+      }
+    }
+  }
+}
+```
+
+The package needs Node.js 24 or later and a running Counterdesk helpdesk (`npm start` in the [repository](https://github.com/khamidov17/counterdesk)). If a trace context is supplied in a request's `_meta` (`traceparent`), the server forwards it to the helpdesk so the calls join one distributed trace.
+
 ## Install a GitHub release
 
 Use Node.js 24 or later and a running Counterdesk API. From the directory where you want to install the client, download the versioned release and verify its checksum:

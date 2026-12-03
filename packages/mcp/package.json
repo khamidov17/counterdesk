@@ -1,8 +1,9 @@
 {
   "name": "counterdesk-mcp",
-  "version": "0.1.2",
-  "private": true,
-  "description": "Ticket-scoped Model Context Protocol tools for the Counterdesk support agent",
+  "version": "0.2.0",
+  "description": "Ticket-scoped MCP (Model Context Protocol) server for the Counterdesk support agent: order lookup, ticket notes, and human-approved refunds over stdio",
+  "author": "khamidov17",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "counterdesk-mcp": "dist/cli.js"
@@ -19,12 +20,15 @@
   "engines": {
     "node": ">=24"
   },
-  "license": "MIT",
   "keywords": [
     "mcp",
+    "model-context-protocol",
+    "mcp-server",
     "helpdesk",
     "support",
-    "stdio"
+    "refunds",
+    "stdio",
+    "agent"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -42,5 +46,9 @@
   "homepage": "https://github.com/khamidov17/counterdesk/tree/main/packages/mcp",
   "bugs": {
     "url": "https://github.com/khamidov17/counterdesk/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

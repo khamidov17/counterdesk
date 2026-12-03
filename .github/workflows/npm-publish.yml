@@ -1,0 +1,41 @@
+name: Publish MCP to npm
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - name: Check the tag against the package version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./packages/mcp/package.json").version')"
+      - run: npm ci
+      - run: npm ci --prefix packages/mcp
+      - run: npm run typecheck && npm run lint && npm test
+      - name: Check the packed executable
+        run: |
+          archive_dir=$(mktemp -d)
+          (cd packages/mcp && npm pack --pack-destination "$archive_dir")
+          bash scripts/verify-mcp-archive.sh "$archive_dir"/*.tgz
+      - name: Publish with provenance
+        if: env.NPM_TOKEN != ''
+        working-directory: packages/mcp
+        env:
+          NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
+        run: npm publish
+      - name: Skip publish without a token
+        if: env.NPM_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN is not set. Tests passed, nothing was published."
