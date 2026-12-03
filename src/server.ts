@@ -191,6 +191,7 @@ const server = createServer(async (req, res) => {
         });
         const parent = contextOf(turn);
         try {
+          const usage = { input: 0, output: 0, cost: 0 };
           const started = Date.now();
           client = await createMcpClient({
             env: {
@@ -215,6 +216,12 @@ const server = createServer(async (req, res) => {
             budgetUsd,
             ledger,
             tracing: { tracer, parent },
+            onEvent(event) {
+              if (event.name !== 'gen_ai.chat' || event.attributes['error.type']) return;
+              usage.input += Number(event.attributes['gen_ai.usage.input_tokens'] ?? 0);
+              usage.output += Number(event.attributes['gen_ai.usage.output_tokens'] ?? 0);
+              usage.cost += Number(event.attributes['support.cost_usd'] ?? 0);
+            },
           });
           db.prepare('UPDATE conversations SET history=? WHERE id=?').run(
             JSON.stringify(result.history),
@@ -222,6 +229,12 @@ const server = createServer(async (req, res) => {
           );
           turn.setAttribute('support.status', result.status);
           turn.setAttribute('support.balance_usd', result.spentUsd);
+          // Totals for the whole turn, so a trace list shows what a conversation cost without opening every call.
+          turn.setAttributes({
+            'gen_ai.usage.input_tokens': usage.input,
+            'gen_ai.usage.output_tokens': usage.output,
+            'support.cost_usd': usage.cost,
+          });
           turn.end();
           return json(res, 200, {
             reply: result.reply,
