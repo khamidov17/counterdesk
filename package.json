@@ -9,27 +9,30 @@
   },
   "scripts": {
     "build": "npm --prefix packages/mcp run build",
-    "prestart": "npm run build",
+    "prestart": "npm run build && node scripts/db.mjs ensure",
     "start": "node --env-file-if-exists=.env src/server.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "pretest": "npm run build",
+    "pretest": "npm run build && node scripts/db.mjs ensure",
     "test": "node --test tests/*.test.mjs && npm --prefix packages/mcp test",
-    "preevaluate": "npm run build",
+    "preevaluate": "npm run build && node scripts/db.mjs ensure",
     "evaluate": "node scripts/evaluate.mjs",
     "stripe:verify": "node --env-file-if-exists=.env scripts/verify-stripe-test.mjs",
-    "preevaluate:provider": "npm run build",
+    "preevaluate:provider": "npm run build && node scripts/db.mjs ensure",
     "evaluate:provider": "node --env-file-if-exists=.env scripts/evaluate-provider.mjs",
     "worker": "node --env-file-if-exists=.env src/worker-main.ts",
     "benchmark:refunds": "node scripts/benchmark-refunds.mjs",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "evaluate:model": "node scripts/evaluate-real-model.mjs",
-    "preevaluate:model": "npm run build"
+    "preevaluate:model": "npm run build && node scripts/db.mjs ensure",
+    "db:migrate": "node scripts/db.mjs migrate",
+    "db:seed": "node scripts/db.mjs seed"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
     "@types/express": "5.0.6",
     "@types/node": "24.10.1",
+    "@types/pg": "8.23.1",
     "eslint": "9.39.5",
     "globals": "17.15.0",
     "prettier": "3.10.1",
@@ -46,6 +49,7 @@
     "@opentelemetry/sdk-trace-node": "2.2.0",
     "@opentelemetry/semantic-conventions": "1.38.0",
     "express": "5.3.0",
-    "jose": "6.3.0"
+    "jose": "6.3.0",
+    "pg": "8.23.1"
   }
 }

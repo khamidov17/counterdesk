@@ -1,10 +1,28 @@
-# Local observability stack: OpenTelemetry Collector -> Jaeger.
+# Local services: PostgreSQL for the helpdesk, and an OpenTelemetry Collector -> Jaeger stack.
 #
 #   docker compose up -d
 #   OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm start   # in another terminal
 #
 # Jaeger UI: http://localhost:16686  (service "counterdesk")
 services:
+  # Development database. The superuser below is for migrations and test setup only; the application
+  # connects as the least-privilege roles that migrations/001_schema.sql creates.
+  postgres:
+    image: postgres:16-alpine
+    # Test-speed settings: the test suite creates and drops a database per test, and each of those forces
+    # a checkpoint. They trade crash durability of this dev database for speed. Not for production.
+    command: ['postgres', '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off']
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${COUNTERDESK_PG_ADMIN_PASSWORD:-dev-only-admin}
+      POSTGRES_DB: counterdesk
+    ports:
+      - '127.0.0.1:55442:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d counterdesk']
+      interval: 2s
+      timeout: 3s
+      retries: 30
   jaeger:
     image: jaegertracing/all-in-one:1.76.0
     environment:
