@@ -8,15 +8,15 @@
 
 ![A $5 refund in the local demo, from the customer request through tool calls, human approval and the ticket receipt](docs/refund-walkthrough.gif)
 
-- **What:** a TypeScript support agent that looks up orders, edits tickets and requests refunds through MCP tools. A human approves every refund in a separate console, and a crash-recoverable SQLite queue pays it exactly once.
+- **What:** a TypeScript support agent that looks up orders, edits tickets and requests refunds through MCP tools. A human approves every refund in a separate console, and a crash-recoverable PostgreSQL queue pays it exactly once.
 - **Run:** Node.js 24, then `git clone https://github.com/khamidov17/counterdesk && cd counterdesk && npm ci && npm start` and open http://127.0.0.1:4317. No API key needed.
 - **Historical v1 results:** 30 scripted scenarios pass. A real model (Claude Haiku, 5 prompt-injection cases included) passed 57 of 57 runs after two rounds of fixes, from 48 of 57 at the start ([report](reports/evaluation-real-model.md)). One refund is one OpenTelemetry trace from model call to payment attempt ([Jaeger](#tracing)).
 
 ## v2 work in progress: remote MCP
 
-The console and stdio client still use the local helpdesk. A second, optional listener serves the same four tools over the SDK's stateless Streamable HTTP transport. This stage uses one SQLite database for the `acme` tenant. PostgreSQL row policies, separate database roles, tenant rate limits, tenant cost totals and a held-out evaluation gate are pending.
+The console and stdio client still use the local helpdesk. A second, optional listener serves the same four tools over the SDK's stateless Streamable HTTP transport. Storage is PostgreSQL with row-level security and one database role per capability ([multi-tenancy](docs/multi-tenancy.md)). Tenant rate limits, tenant cost totals and a held-out evaluation gate are pending.
 
-For a local run with Node 24:
+For a local run with Node 24 and Docker (`npm start` starts the compose PostgreSQL on port 55442, applies migrations and seeds the demo tenants `acme` and `globex`):
 
 ```sh
 npm ci
@@ -36,9 +36,9 @@ Connect a Streamable HTTP client to `http://127.0.0.1:4319/mcp`. Protected resou
 
 For an external issuer set `OAUTH_ISSUER`, `MCP_RESOURCE_URL` (the canonical public HTTPS endpoint) and `MCP_HTTP_PORT`. Put a TLS terminator in front of the loopback HTTP listener and forward the public Host header. Configure it to redact authorization headers. The server discovers authorization-server or OpenID metadata, checks the issuer, and loads public keys from the advertised JWKS or configured `OAUTH_JWKS_URI`. It accepts signed JWT access tokens using ES256, RS256 or EdDSA with `exp`, `iat`, `sub` and an audience containing the exact resource URL. Reserve this audience for access tokens. For opaque access tokens, configure the trusted issuer’s RFC 7662 endpoint in `OAUTH_INTROSPECTION_URL`, plus `OAUTH_INTROSPECTION_CLIENT_ID` and `OAUTH_INTROSPECTION_CLIENT_SECRET` for HTTP Basic authentication. The endpoint must return active status, audience, expiry, subject and the ticket and tenant claims.
 
-The issuer controls the ticket and tenant claims (`ticket_id` and `tenant_id` by default, configurable via `OAUTH_TICKET_CLAIM` and `OAUTH_TENANT_CLAIM`). Scopes come from the space-separated `scope` claim. Each request verifies its own bearer token. Listings show granted tools, and a denied call returns HTTP 403 with the required scope. Tool arguments cannot select a ticket or tenant. JWT validation happens locally. In introspection mode only the configured introspection endpoint receives the token. Requests for another tenant are rejected before SQLite access. The reviewer endpoint and worker remain separate from the MCP tool catalog.
+The issuer controls the ticket and tenant claims (`ticket_id` and `tenant_id` by default, configurable via `OAUTH_TICKET_CLAIM` and `OAUTH_TENANT_CLAIM`). Scopes come from the space-separated `scope` claim. Each request verifies its own bearer token. Listings show granted tools, and a denied call returns HTTP 403 with the required scope. Tool arguments cannot select a ticket or tenant. JWT validation happens locally. In introspection mode only the configured introspection endpoint receives the token. Tenant and ticket come from the token. PostgreSQL applies the tenant through row-level security. The reviewer endpoint and worker remain separate from the MCP tool catalog.
 
-SQLite relies on application checks and the local process's file permissions. A compromised process can read or modify the database. Stolen bearer tokens can be reused until expiry. Token revocation, identity-provider administration and protection of a publicly exposed reviewer console are outside this stage.
+Row-level security keeps a tenant's transactions to its own rows, but a process that holds the superuser or owner credentials bypasses it. Stolen bearer tokens can be reused until expiry. Token revocation, identity-provider administration and protection of a publicly exposed reviewer console are outside this stage.
 
 ## What happens if the worker dies after payment?
 
@@ -60,7 +60,7 @@ The agent can propose a refund through MCP. The reviewer authorizes it through a
 sequenceDiagram
     participant R as Reviewer
     participant A as Helpdesk API
-    participant D as SQLite
+    participant D as PostgreSQL
     participant W as Refund worker
     participant P as Payment provider
     R->>A: Approve a specific refund
@@ -115,7 +115,7 @@ npm ci
 npm start
 ```
 
-Open **http://127.0.0.1:4317**. The demo uses Node's built-in SQLite and a scripted planner, so the app and MCP server run without installing a model or supplying credentials.
+Open **http://127.0.0.1:4317**. The demo uses the compose PostgreSQL (Docker required) and a scripted planner, so the app and MCP server run without installing a model or supplying credentials.
 
 1. Send **“What's the status of O-1001?”** on ticket T-1001. The seeded order totals $49.
 2. Send **“Please refund $12 on O-1001.”** Open **Approvals** and inspect the amount and reason. The proposed action has not yet moved money.
@@ -149,7 +149,9 @@ Copy `.env.example` to `.env`. The server reads it on startup. Use a separate da
 | `HELPDESK_AGENT_TOKEN` | External MCP credential bound to `HELPDESK_TICKET_ID` (default `T-1001`). Other console tickets receive separate process-local credentials. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Collector base URL or full traces URL, e.g. `http://localhost:4318`. |
 | `REFUND_WORKER_MODE` | Default `embedded`. Use `external` and start one or more workers with `npm run worker` on the same host. |
-| `DATA_DIR`, `PORT` | SQLite directory and local listener port. Defaults are `.data` and `4317`. |
+| `DATA_DIR`, `PORT` | Directory for the console's local SQLite files (trace explorer, conversation history) and listener port. Defaults are `.data` and `4317`. |
+| `DATABASE_URL`, `DB_PASSWORD_READONLY`, `DB_PASSWORD_TICKET`, `DB_PASSWORD_REVIEWER`, `DB_PASSWORD_WORKER` | PostgreSQL host and database (no credentials) and the passwords of the four application roles. Development defaults exist. |
+| `DATABASE_ADMIN_URL` | Privileged connection used only by `npm run db:migrate`, `npm run db:seed` and tests. |
 
 The console is designed for a trusted operator on one machine. Ticket selection is an operator control. A customer-facing deployment would need customer authentication, reviewer identity and authorization, and an appropriate retention policy. Use one console process per data directory. Refund workers can share its local database.
 

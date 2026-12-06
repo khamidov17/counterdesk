@@ -1,6 +1,6 @@
 # Operating the refund worker
 
-A reviewer approves a specific refund amount on a specific order. The HTTP response is `202 Accepted` once a single SQLite transaction has saved the decision and enqueued the refund. The approval stays `processing` and the amount stays reserved while the worker contacts the payment provider. The ticket receives a receipt when the provider confirms success.
+A reviewer approves a specific refund amount on a specific order. The HTTP response is `202 Accepted` once a single PostgreSQL transaction has saved the decision and enqueued the refund. The approval stays `processing` and the amount stays reserved while the worker contacts the payment provider. The ticket receives a receipt when the provider confirms success.
 
 ## Run it
 
@@ -33,12 +33,12 @@ Open **Approvals**. The top line covers all tickets. It shows outstanding jobs, 
 
 After eight attempts in a retry window, or immediately on an ambiguous reconciliation, the job waits for a reviewer. Once you have investigated and there is a recoverable outcome, select **Resume retries** on the original approval. This starts a fresh retry window and preserves the original provider key, first-attempt time and lifetime attempt count. With no provider ID and an attempt at least 23 hours old, the worker uses read-only reconciliation. An unmatched or ambiguous result stays reserved for investigation. Issuing a separate refund during this investigation could pay twice.
 
-A confirmed provider failure closes the approval as `failed`, releases the reservation and adds a failure note. A confirmed success increments the order's refunded cents, closes the approval, completes the job and appends one receipt note in one transaction. An expired worker cannot settle over its replacement.
+A confirmed provider failure closes the approval as `failed`, releases the reservation and adds a failure note. A confirmed success appends one ledger entry (the database allows one per approval), closes the approval, completes the job and appends one receipt note in one transaction. Only the `cd_worker` database role can write the ledger. An expired worker cannot settle over its replacement.
 
 ## Restart and restore
 
-Use SIGTERM for a planned stop. A worker finishes its current attempt before exiting. To drain before maintenance, stop accepting new approvals and keep a worker running until the outstanding count is zero. Resolve any jobs awaiting reconciliation. For a cold backup, stop the console and all workers, then copy the entire data directory, including SQLite sidecar files. Keep the payment configuration associated with that backup.
+Use SIGTERM for a planned stop. A worker finishes its current attempt before exiting. To drain before maintenance, stop accepting new approvals and keep a worker running until the outstanding count is zero. Resolve any jobs awaiting reconciliation. For a backup, use `pg_dump` of the helpdesk database (or a base backup) and keep the payment configuration associated with it. The console's trace explorer and conversation history are separate SQLite files in the data directory (`traces.sqlite`, `conversations.sqlite`) and are not part of that dump.
 
-On upgrade from 0.1.x, startup enqueues previously authorized refunds still in `processing`. A missing first-attempt timestamp on a legacy approval triggers read-only recovery. Pending requests still require a reviewer. Keep the pre-upgrade backup and avoid running mixed versions against a live directory. A backup restore can move local state behind the payment provider: reconcile refunds made since the backup with the provider ledger before reopening approvals.
+v2 starts from an empty PostgreSQL schema. There is no importer for the v1 SQLite helpdesk file, so finish or settle v1 refunds before switching. A backup restore can move local state behind the payment provider: reconcile refunds made since the backup with the provider ledger before reopening approvals.
 
 [Process-crash and concurrent-worker tests](../tests/refund-worker.test.mjs) · [Measured recovery time](refund-performance.md) · [Stripe sandbox setup](stripe.md)

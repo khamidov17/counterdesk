@@ -1,5 +1,7 @@
 # Refund throughput and crash recovery
 
+> These are **v1 measurements, taken with the SQLite queue**. v2 keeps the queue in PostgreSQL (claims use `FOR UPDATE SKIP LOCKED`, see [multi-tenancy](multi-tenancy.md)). The benchmark script has been ported, but the numbers below have not been re-measured on PostgreSQL and should not be read as v2 results.
+
 This benchmark measures the path from an HTTP reviewer decision to a settled refund on one Linux host. The payment simulator uses a separate SQLite ledger, honors the approval UUID as its idempotency key, and delays each HTTP response by 10 ms. Jobs use the same approval handler, local review and worker tracing, storage transactions, polling loop and lease settings as the console. The benchmark excludes model calls, trace export and Stripe's network latency.
 
 ## Workload and results
@@ -36,7 +38,7 @@ The measured host reported Linux 6.18.64 x64, Node 24.22.3, SQLite 3.54.1, an In
 
 [Raw measurements](../reports/refund-benchmark.json) · [Benchmark source](../scripts/benchmark-refunds.mjs) · [Payment simulator and invariant checks](../tests/workers/fixture.mjs)
 
-## Why keep the queue in SQLite?
+## v1 decision: why the queue was in SQLite (superseded in v2)
 
 The intended deployment has one operator console on one host. Keeping the approval and job in the same database lets one transaction commit both. A second worker can use time spent waiting on the provider, since the first releases its database transaction before network I/O. In this workload, two workers reduced the median settlement p95 by 1.122 s. The 30-second lease sets a visible cost for process-crash recovery in exchange for tolerating brief stalls.
 

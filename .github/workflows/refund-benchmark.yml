@@ -6,11 +6,26 @@ jobs:
   benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: dev-only-admin
+          POSTGRES_DB: counterdesk
+        ports:
+          - 55442:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      DATABASE_ADMIN_URL: postgres://postgres:dev-only-admin@127.0.0.1:55442/counterdesk
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+      - run: npm ci
+      - run: node scripts/db.mjs ensure
       - name: Measure the queue and verify receipt counts
         run: node scripts/benchmark-refunds.mjs "$RUNNER_TEMP/refunds.json"
       - name: Record measurements in the run summary
