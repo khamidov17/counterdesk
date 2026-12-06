@@ -26,7 +26,12 @@
     "evaluate:model": "node scripts/evaluate-real-model.mjs",
     "preevaluate:model": "npm run build && node scripts/db.mjs ensure",
     "db:migrate": "node scripts/db.mjs migrate",
-    "db:seed": "node scripts/db.mjs seed"
+    "db:seed": "node scripts/db.mjs seed",
+    "evaluate:gate": "node scripts/evaluate-golden.mjs",
+    "preevaluate:gate": "npm run build && node scripts/db.mjs ensure",
+    "evaluate:golden": "node --env-file-if-exists=.env scripts/evaluate-golden.mjs --real",
+    "preevaluate:golden": "npm run build && node scripts/db.mjs ensure",
+    "labels:agreement": "node scripts/judged-labels.mjs agreement"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",

@@ -30,6 +30,8 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run evaluate
+      - name: Eval gate (deterministic replay of the golden set; fails below evals/thresholds.json)
+        run: npm run evaluate:gate
       - run: node scripts/evaluate-provider.mjs --demo
       - name: Install and exercise the packed MCP executable
         run: |
