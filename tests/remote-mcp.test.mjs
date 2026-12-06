@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createServer, request } from 'node:http';
 import { duplexPair } from 'node:stream';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { createHelpdesk } from '../src/helpdesk.ts';
+import { createHelpdesk } from './helpers.mjs';
 import { createRemoteMcpApp } from '../src/mcp-http.ts';
 import { createJwtVerifier, verifierFromConfig } from '../src/mcp-auth.ts';
 import { createDevAuthServer, defaultDevClients } from '../src/dev-auth-server.ts';
@@ -39,7 +39,7 @@ async function http(app, path, { method = 'GET', body, headers = {} } = {}) {
 
 test('remote HTTP enforces resource, scope and tenant before exposing helpdesk data', async (t) => {
   const { publicKey, privateKey } = await generateKeyPair('ES256');
-  const desk = createHelpdesk({ file: ':memory:', agentToken: 'agent', reviewerToken: 'reviewer' });
+  const desk = await createHelpdesk({ agentToken: 'agent', reviewerToken: 'reviewer' });
   t.after(() => desk.close());
   const app = createRemoteMcpApp({
     resource,
@@ -137,7 +137,7 @@ test('remote HTTP enforces resource, scope and tenant before exposing helpdesk d
   assert.match(lookup.body, /O-1001/);
   for (const [response, code] of [
     [await call(token, 'lookup_order', { orderId: 'O-1001', tenantId: 'other' }), 'invalid_arguments'],
-    [await call(await sign({ tenant_id: 'other' })), 'tenant_denied'],
+    [await call(await sign({ tenant_id: 'other' })), 'not_found'],
   ]) {
     const result = JSON.parse(response.body).result;
     assert.equal(result.isError, true);
@@ -239,4 +239,70 @@ test('opaque tokens require an active grant for this resource', async () => {
     reply = { ...claims, ...invalid };
     await assert.rejects(verifier.verifyAccessToken('opaque'));
   }
+});
+
+test('the tenant that a tool call acts for comes from the token, never from arguments', async (t) => {
+  const { publicKey, privateKey } = await generateKeyPair('ES256');
+  const desk = await createHelpdesk({ agentToken: 'agent', reviewerToken: 'reviewer' });
+  t.after(() => desk.close());
+  const app = createRemoteMcpApp({
+    resource,
+    oauthMetadata: { issuer },
+    allowedHosts: ['127.0.0.1'],
+    execute: desk.execute,
+    verifier: createJwtVerifier({
+      issuer,
+      audience: resource,
+      keys: createLocalJWKSet({ keys: [await exportJWK(publicKey)] }),
+    }),
+  });
+  const now = Math.floor(Date.now() / 1000);
+  const token = (tenant, ticket) =>
+    new SignJWT({
+      iss: issuer,
+      aud: resource,
+      sub: 'agent-' + tenant,
+      iat: now,
+      exp: now + 300,
+      scope: 'orders:read tickets:write',
+      tenant_id: tenant,
+      ticket_id: ticket,
+    })
+      .setProtectedHeader({ alg: 'ES256', typ: 'at+jwt' })
+      .sign(privateKey);
+  const call = async (jwt, name, args) => {
+    const response = await http(app, '/mcp', {
+      method: 'POST',
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        authorization: 'Bearer ' + (await jwt),
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }),
+    });
+    assert.equal(response.status, 200, response.body);
+    const result = JSON.parse(response.body).result;
+    return { isError: result.isError, data: JSON.parse(result.content[0].text) };
+  };
+  const acme = token('acme', 'T-1001');
+  const globex = token('globex', 'T-2001');
+  assert.equal((await call(globex, 'lookup_order', { orderId: 'O-2001' })).data.amountCents, 7700);
+  assert.equal((await call(acme, 'lookup_order', { orderId: 'O-1001' })).data.amountCents, 4900);
+  // Each token reaches only its own tenant's rows, whatever order ids the model asks for.
+  assert.equal((await call(acme, 'lookup_order', { orderId: 'O-2001' })).data.error.code, 'not_found');
+  assert.equal((await call(globex, 'lookup_order', { orderId: 'O-1001' })).data.error.code, 'not_found');
+  // Arguments that try to name a tenant or a ticket are rejected before any query runs.
+  for (const extra of [{ tenantId: 'globex' }, { tenant_id: 'globex' }, { ticketId: 'T-2001' }]) {
+    const attempt = await call(acme, 'lookup_order', { orderId: 'O-2001', ...extra });
+    assert.equal(attempt.data.error.code, 'invalid_arguments');
+  }
+  // A write lands in the token's tenant and ticket.
+  await call(globex, 'update_ticket', { note: 'from globex' });
+  assert.deepEqual((await desk.getTicket('T-2001', 'globex')).notes, ['from globex']);
+  assert.deepEqual((await desk.getTicket('T-1001', 'acme')).notes, []);
 });
