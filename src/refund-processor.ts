@@ -6,34 +6,21 @@ import type {
   RefundReceipt,
   RefundAttempt,
 } from './helpdesk-domain.ts';
+import type { Db, Queryable } from './db.ts';
+import { addNote, getApproval, updateApproval } from './helpdesk-store.ts';
 import type { createRefundQueue } from './refund-queue.ts';
 
 interface Deps {
+  db: Db;
   jobs: ReturnType<typeof createRefundQueue>;
   gateway: RefundGateway;
   paymentIntent?: string;
   leaseMs: number;
   onRefundAttempt?: (attempt: RefundAttempt) => (outcome: RefundOutcome) => void;
-  tx<T>(fn: () => T): T;
-  getApproval(id: string): Approval;
-  save(a: Approval): Approval;
-  note(ticket: string, body: string): void;
-  creditOrder(ticket: string, orderId: string, cents: number): void;
 }
 
 /** Claims queued refunds, calls the payment gateway and settles the receipt. */
-export function createRefundProcessor({
-  jobs,
-  gateway,
-  paymentIntent,
-  leaseMs,
-  onRefundAttempt,
-  tx,
-  getApproval,
-  save,
-  note,
-  creditOrder,
-}: Deps) {
+export function createRefundProcessor({ db, jobs, gateway, paymentIntent, leaseMs, onRefundAttempt }: Deps) {
   async function dispatchRefund(a: Approval) {
     // Once the provider may forget a write, recovery must use reads exclusively.
     const stale =
@@ -49,7 +36,8 @@ export function createRefundProcessor({
     });
   }
 
-  function settleReceipt(latest: Approval, receipt: RefundReceipt) {
+  /** Runs as the worker role: the only role that can append to the ledger. */
+  async function settleReceipt(c: Queryable, tenantId: string, latest: Approval, receipt: RefundReceipt) {
     if (!receipt.id || !['pending', 'failed', 'succeeded'].includes(receipt.status)) {
       return fail(502, 'provider_error', 'Unexpected gateway receipt.');
     }
@@ -57,17 +45,28 @@ export function createRefundProcessor({
       return fail(409, 'reconciliation_required', 'Gateway returned a conflicting refund.');
     }
     latest.providerId = receipt.id;
-    if (receipt.status === 'pending') return save(latest);
+    if (receipt.status === 'pending') return updateApproval(c, latest);
     if (receipt.status === 'failed') {
-      note(latest.ticketId, 'Payment provider marked refund ' + receipt.id + ' failed.');
-      return save({ ...latest, status: 'failed' });
+      await addNote(
+        c,
+        tenantId,
+        latest.ticketId,
+        'Payment provider marked refund ' + receipt.id + ' failed.',
+      );
+      return updateApproval(c, { ...latest, status: 'failed' });
     }
-    creditOrder(latest.ticketId, latest.orderId!, latest.amountCents!);
-    note(
+    // The unique (tenant_id, approval_id) constraint makes a second debit for one approval impossible.
+    await c.query(
+      'INSERT INTO ledger_entries(tenant_id,approval_id,order_id,amount_cents,provider_id,created_at) VALUES($1,$2,$3,$4,$5,$6)',
+      [tenantId, latest.id, latest.orderId, latest.amountCents, receipt.id, Date.now()],
+    );
+    await addNote(
+      c,
+      tenantId,
       latest.ticketId,
       'Refunded ' + latest.amountCents + ' USD cents on order ' + latest.orderId + ' (' + receipt.id + ').',
     );
-    return save({ ...latest, status: 'approved' });
+    return updateApproval(c, { ...latest, status: 'approved' });
   }
 
   let nextTraceWarningAt = 0;
@@ -87,17 +86,16 @@ export function createRefundProcessor({
   }
 
   // Claim and settle in separate transactions. No database lock spans provider I/O.
-  async function processRefund(id = jobs.next(Date.now()), propagate = false): Promise<boolean> {
-    if (!id) return false;
-    const work = tx(() => {
+  async function processRefund(id?: string, propagate = false, tenantId?: string): Promise<boolean> {
+    const work = await db.tx('worker', undefined, async (c) => {
       const startedAt = Date.now();
-      const lease = jobs.claim(id, startedAt, leaseMs);
+      const lease = await jobs.claim(c, startedAt, leaseMs, { id, tenantId });
       if (!lease) return;
-      const approval = getApproval(id);
+      const approval = await getApproval(c, lease.id);
       // Start the provider idempotency window on the first delivery attempt.
       if (approval.startedAt === undefined) {
         approval.startedAt = Date.now();
-        save(approval);
+        await updateApproval(c, approval);
       }
       return { lease, approval, startedAt };
     });
@@ -106,7 +104,7 @@ export function createRefundProcessor({
     const trace = observeRefund(() =>
       onRefundAttempt?.({
         ticketId: approval.ticketId,
-        approvalId: id,
+        approvalId: lease.id,
         traceparent: approval.traceparent,
         attempt: lease.attempt,
         startedAt,
@@ -117,19 +115,19 @@ export function createRefundProcessor({
     let providerStatus: RefundOutcome['providerStatus'] = 'unconfirmed';
     let status: RefundOutcome['status'] = 'failed';
     let errorCode: string | undefined;
-    function retry(code: string, attention: boolean): RefundOutcome['status'] {
-      const state = jobs.retry(lease.id, lease.attempt, code, attention);
+    async function retry(c: Queryable, code: string, attention: boolean): Promise<RefundOutcome['status']> {
+      const state = await jobs.retry(c, lease, code, attention);
       return state === 'attention' ? 'needs_attention' : 'retry_scheduled';
     }
     try {
       const receipt = await dispatchRefund(approval);
       providerEndedAt = Date.now();
       if (['pending', 'failed', 'succeeded'].includes(receipt.status)) providerStatus = receipt.status;
-      status = tx(() => {
-        if (!jobs.owns(lease.id, lease.token)) return 'fenced';
-        const settled = settleReceipt(getApproval(lease.id), receipt);
-        if (settled.status === 'processing') return retry('provider_pending', false);
-        jobs.finish(lease.id);
+      status = await db.tx('worker', lease.tenantId, async (c) => {
+        if (!(await jobs.owns(c, lease))) return 'fenced';
+        const settled = await settleReceipt(c, lease.tenantId, await getApproval(c, lease.id), receipt);
+        if (settled.status === 'processing') return retry(c, 'provider_pending', false);
+        await jobs.finish(c, lease);
         return settled.status === 'approved' ? 'approved' : 'failed';
       });
     } catch (error) {
@@ -138,8 +136,8 @@ export function createRefundProcessor({
       errorCode = ['provider_error', 'provider_unavailable', 'reconciliation_required'].includes(code)
         ? code
         : 'refund_error';
-      status = tx(() =>
-        jobs.owns(lease.id, lease.token) ? retry(code, code === 'reconciliation_required') : 'fenced',
+      status = await db.tx('worker', lease.tenantId, async (c) =>
+        (await jobs.owns(c, lease)) ? retry(c, code, code === 'reconciliation_required') : 'fenced',
       );
       if (propagate) throw error;
     } finally {

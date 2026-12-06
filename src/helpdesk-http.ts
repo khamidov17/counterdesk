@@ -37,7 +37,7 @@ interface Deps {
   tokenForTicket(ticketId: string): string;
   execute(name: string, input: unknown, context: ToolContext): Promise<unknown>;
   decide(id: string, decision: ReviewDecision, options?: { deferRefund?: boolean }): Promise<Approval>;
-  listApprovals(ticketId?: string): Approval[];
+  listApprovals(ticketId?: string): Promise<Approval[]>;
   tracer?: Tracer;
 }
 
@@ -96,7 +96,7 @@ export function createHttpHandler({
         data = approval;
         if (approval.status === 'processing') status = 202;
       } else if (queue && req.method === 'GET') {
-        data = listApprovals(url.searchParams.get('ticketId') ?? undefined);
+        data = await listApprovals(url.searchParams.get('ticketId') ?? undefined);
       } else fail(405, 'method_not_allowed', 'Unsupported HTTP method.');
     } catch (err) {
       const e =

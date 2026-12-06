@@ -42,9 +42,8 @@ const tracer = telemetry.tracer;
 // The credential-free demo has no typed token. The console proves itself with an httpOnly cookie that
 // script, /api/console and the model never see.
 const consoleSession = sandboxReviewer ? randomBytes(32).toString('hex') : undefined;
-const desk = createHelpdesk({
+const desk = await createHelpdesk({
   consoleSession,
-  file: join(directory, 'helpdesk.sqlite'),
   agentToken,
   reviewerToken,
   agentTicketId: env.HELPDESK_TICKET_ID,
@@ -123,15 +122,15 @@ const server = createServer(async (req, res) => {
     if (await desk.handle(req, res)) return;
     if (url.pathname === '/api/console' && req.method === 'GET') {
       const ticketId = url.searchParams.get('ticketId') ?? 'T-1001';
-      const ticket = desk.getTicket(ticketId);
+      const ticket = await desk.getTicket(ticketId);
       return json(res, 200, {
         conversationId: ticketId,
         ticket,
         messages: history(ticketId),
         traces: traces.list(ticketId),
-        approvals: desk.listApprovals(ticketId),
-        refundJobs: desk.refundJobs(ticketId),
-        queue: desk.queueSummary(),
+        approvals: await desk.listApprovals(ticketId),
+        refundJobs: await desk.refundJobs(ticketId),
+        queue: await desk.queueSummary(),
         budgetUsd,
         spentUsd: ledger.get(ticketId),
         provider: provider.name,
@@ -152,7 +151,7 @@ const server = createServer(async (req, res) => {
           'invalid_input',
           'Supply ticketId and action reset, or topup with amountUsd 0-10.',
         );
-      desk.getTicket(body.ticketId);
+      await desk.getTicket(body.ticketId);
       if (active.has(body.ticketId))
         throw new HelpdeskError(409, 'turn_running', 'A turn is running for this ticket.');
       const spent = adjustBudget(ledger, body.ticketId, change);
@@ -172,7 +171,7 @@ const server = createServer(async (req, res) => {
         throw new HelpdeskError(400, 'invalid_input', 'Supply ticketId and a message of 1–4000 characters');
       }
       const { ticketId, message } = body;
-      desk.getTicket(ticketId);
+      await desk.getTicket(ticketId);
       if (active.has(ticketId))
         return json(res, 409, { error: { message: 'A turn is already running for this ticket' } });
       active.add(ticketId);
@@ -293,7 +292,7 @@ function stop() {
       await telemetry.shutdown();
       traces.close();
     } finally {
-      desk.close();
+      await desk.close();
       db.close();
     }
   });

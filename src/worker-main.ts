@@ -16,9 +16,8 @@ const telemetry = initTelemetry({
     (base ? base.replace(/\/$/, '') + '/v1/traces' : undefined),
   role: 'refund-worker',
 });
-const desk = createHelpdesk({
+const desk = await createHelpdesk({
   tracer: telemetry.tracer,
-  file: resolve(process.env.DATA_DIR ?? '.data', 'helpdesk.sqlite'),
   agentToken: randomUUID(),
   reviewerToken: randomUUID(),
   stripeTestKey: process.env.STRIPE_SECRET_KEY,
@@ -29,7 +28,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => controlle
 try {
   await runRefundWorker(desk.processRefund, controller.signal);
 } finally {
-  desk.close();
+  await desk.close();
   await telemetry.shutdown();
   traces.close();
 }
