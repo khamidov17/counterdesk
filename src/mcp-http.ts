@@ -16,6 +16,7 @@ import { isObject, tools, validationError } from '../packages/mcp/src/tools.ts';
 import { HelpdeskError } from './helpdesk-domain.ts';
 import type { ToolContext } from './helpdesk-domain.ts';
 import { principalOf } from './mcp-auth.ts';
+import type { RateLimiter } from './rate-limit.ts';
 import { toolScopes } from './mcp-scopes.ts';
 
 export interface RemoteMcpOptions {
@@ -27,6 +28,8 @@ export interface RemoteMcpOptions {
   oauthMetadata: OAuthMetadata;
   /** Host header values accepted (DNS-rebinding protection), e.g. ['127.0.0.1']. */
   allowedHosts: string[];
+  /** Per-tenant and per-token token buckets, applied after the token is verified. */
+  rateLimiter?: RateLimiter;
 }
 
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -125,6 +128,25 @@ export function createRemoteMcpApp(options: RemoteMcpOptions) {
   );
   app.post(endpoint, express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
     const auth = req.auth!;
+    if (options.rateLimiter) {
+      const principal = principalOf(auth);
+      // Every JSON-RPC message costs one request, so a batch cannot get around the limit.
+      const cost = Array.isArray(req.body) ? Math.max(1, req.body.length) : 1;
+      const jti = auth.extra?.jti;
+      const decision = options.rateLimiter.check(
+        principal.tenantId,
+        typeof jti === 'string' ? jti : principal.subject,
+        cost,
+      );
+      if (!decision.allowed) {
+        res.status(429).set('Retry-After', String(decision.retryAfterSeconds)).json({
+          error: 'rate_limited',
+          scope: decision.scope,
+          retry_after_seconds: decision.retryAfterSeconds,
+        });
+        return;
+      }
+    }
     const calls = toolCalls(req.body);
     // Per-tool scope check. A missing scope is a 403 with the scope to request (step-up), not a tool error.
     const missing = [

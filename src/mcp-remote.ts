@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { createDevAuthServer, defaultDevClients } from './dev-auth-server.ts';
 import { readAuthConfig, verifierFromConfig } from './mcp-auth.ts';
 import { createRemoteMcpApp, type RemoteMcpOptions } from './mcp-http.ts';
+import { limiterFromEnv } from './rate-limit.ts';
 
 async function listen(server: Server, port: number, host: string) {
   server.listen(port, host);
@@ -66,6 +67,7 @@ export async function startRemoteMcp(
       verifier,
       resource,
       oauthMetadata: metadata,
+      rateLimiter: limiterFromEnv(env),
       allowedHosts: (env.MCP_ALLOWED_HOSTS ?? new URL(resource).hostname).split(','),
     });
     mcpServer.on('request', app);
