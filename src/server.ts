@@ -10,7 +10,9 @@ import { runRefundWorker } from './refund-worker.ts';
 import { contextOf, failSpan, initTelemetry, SpanKind } from './otel.ts';
 import { providerFromEnv } from './provider-env.ts';
 import { startRemoteMcp } from './mcp-remote.ts';
+import { priceTable } from './model-prices.ts';
 import { createTraceStore } from './telemetry.ts';
+import { createUsageStore } from './usage.ts';
 
 const env = process.env;
 const port = Number(env.PORT ?? 4317);
@@ -51,6 +53,7 @@ const desk = await createHelpdesk({
   stripePaymentIntent: env.STRIPE_PAYMENT_INTENT,
   tracer,
 });
+const usageStore = createUsageStore(desk.db);
 const workerMode = env.REFUND_WORKER_MODE ?? 'embedded';
 if (!['embedded', 'external'].includes(workerMode)) throw new Error('Invalid REFUND_WORKER_MODE');
 const workerStop = new AbortController();
@@ -139,6 +142,11 @@ const server = createServer(async (req, res) => {
         reviewerSession: desk.isReviewer(req),
       });
     }
+    if (url.pathname === '/api/usage' && req.method === 'GET') {
+      if (!desk.isReviewer(req))
+        throw new HelpdeskError(401, 'unauthorized', 'Reviewer credentials are required.');
+      return json(res, 200, await usageStore.totals());
+    }
     if (url.pathname === '/api/budget' && req.method === 'POST') {
       if (!desk.isReviewer(req))
         throw new HelpdeskError(401, 'unauthorized', 'Reviewer credentials are required.');
@@ -185,6 +193,7 @@ const server = createServer(async (req, res) => {
             'gen_ai.agent.name': 'counterdesk-support',
             'gen_ai.system': provider.system,
             'gen_ai.request.model': provider.name,
+            'support.tenant.id': desk.tenantId,
             'support.ticket.id': ticketId,
             'support.conversation.id': ticketId,
           },
@@ -234,8 +243,25 @@ const server = createServer(async (req, res) => {
             'gen_ai.usage.input_tokens': usage.input,
             'gen_ai.usage.output_tokens': usage.output,
             'support.cost_usd': usage.cost,
+            // The cost is an estimate from the price table (or the provider's own report), not an invoice.
+            'support.cost.estimated': true,
+            'support.cost.price_table_as_of': priceTable.asOf,
           });
           turn.end();
+          try {
+            await usageStore.record({
+              tenantId: desk.tenantId,
+              ticketId,
+              model: provider.name,
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+              costUsd: usage.cost,
+              traceId: turn.spanContext().traceId,
+            });
+          } catch {
+            // A failed usage write must not change the reply the customer already earned.
+            console.error('Could not record model usage for the tenant totals');
+          }
           return json(res, 200, {
             reply: result.reply,
             status: result.status,

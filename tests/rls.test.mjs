@@ -20,7 +20,7 @@ async function withDatabase(fn) {
 
 test('application roles are neither superusers nor table owners and cannot bypass row-level security', async () => {
   await withDatabase(async ({ database, db }) => {
-    for (const role of ['readonly', 'ticket', 'reviewer', 'worker']) {
+    for (const role of ['readonly', 'ticket', 'reviewer', 'worker', 'usage']) {
       const [{ current_user, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb }] = (
         await db.tx(role, 'acme', (c) =>
           c.query(`SELECT current_user, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb

@@ -11,6 +11,7 @@ import {
   type Provider,
   type ToolCall,
 } from './agent-types.ts';
+import { priceFor } from './model-prices.ts';
 
 export function functionSpecs(tools: ModelRequest['tools']) {
   return tools.map(({ name, description, inputSchema }) => ({
@@ -27,16 +28,14 @@ export function openAIProvider(options: {
 }): Provider {
   const model = options.model ?? 'gpt-4.1-mini';
   if (!options.apiKey) throw new Error('OpenAI API key required');
-  if (
-    model !== 'gpt-4.1-mini' &&
-    (options.inputUsdPerMillion === undefined || options.outputUsdPerMillion === undefined)
-  )
+  const price = priceFor(model);
+  if (!price && (options.inputUsdPerMillion === undefined || options.outputUsdPerMillion === undefined))
     throw new Error('Supply both token rates for this model');
   return {
     name: model,
     system: 'openai',
-    inputUsdPerMillion: options.inputUsdPerMillion ?? 0.4,
-    outputUsdPerMillion: options.outputUsdPerMillion ?? 1.6,
+    inputUsdPerMillion: options.inputUsdPerMillion ?? price!.inputPerMillion,
+    outputUsdPerMillion: options.outputUsdPerMillion ?? price!.outputPerMillion,
     async complete({ messages, tools, signal, maxOutputTokens }) {
       const response = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -170,7 +169,7 @@ export const demoProvider: Provider = {
   },
 };
 
-// Haiku 4.5 list price. Override with INPUT_USD_PER_MILLION and OUTPUT_USD_PER_MILLION for other models.
+// Rates come from config/model-prices.json. Override with INPUT_USD_PER_MILLION and OUTPUT_USD_PER_MILLION.
 const ANTHROPIC_DEFAULT_MODEL = 'claude-haiku-4-5';
 
 function toAnthropic(messages: Message[]) {
@@ -212,18 +211,16 @@ export function anthropicProvider(options: {
 }): Provider {
   const model = options.model ?? ANTHROPIC_DEFAULT_MODEL;
   if (!options.apiKey) throw new Error('Anthropic API key required');
-  if (
-    model !== ANTHROPIC_DEFAULT_MODEL &&
-    (options.inputUsdPerMillion === undefined || options.outputUsdPerMillion === undefined)
-  )
+  const price = priceFor(model);
+  if (!price && (options.inputUsdPerMillion === undefined || options.outputUsdPerMillion === undefined))
     throw new Error('Supply both token rates for this model');
   // The agent owns retries, timeouts and budget reservations, so the SDK must not retry on its own.
   const client = new Anthropic({ apiKey: options.apiKey, maxRetries: 0, baseURL: options.baseURL });
   return {
     name: model,
     system: 'anthropic',
-    inputUsdPerMillion: options.inputUsdPerMillion ?? 1,
-    outputUsdPerMillion: options.outputUsdPerMillion ?? 5,
+    inputUsdPerMillion: options.inputUsdPerMillion ?? price!.inputPerMillion,
+    outputUsdPerMillion: options.outputUsdPerMillion ?? price!.outputPerMillion,
     async complete({ messages, tools, signal, maxOutputTokens }) {
       const { system, messages: converted } = toAnthropic(messages);
       let response;

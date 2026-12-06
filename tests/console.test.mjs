@@ -82,6 +82,27 @@ test(
         (await (await fetch(base + '/api/console', { headers: { Cookie: cookie } })).json()).reviewerSession,
         true,
       );
+      // Cost tracing: the turn span carries tenant, model, token counts and an estimated cost, and the
+      // per-tenant totals are available to the reviewer only.
+      const turnSpan = before.traces
+        .flatMap((t) => t.spans)
+        .find(
+          (s) =>
+            s.name === 'invoke_agent counterdesk-support' && s.attributes['support.ticket.id'] === 'T-1001',
+        );
+      assert.equal(turnSpan.attributes['support.tenant.id'], 'acme');
+      assert.equal(turnSpan.attributes['gen_ai.request.model'], 'demo-scripted');
+      assert.ok(turnSpan.attributes['gen_ai.usage.input_tokens'] > 0);
+      assert.ok(turnSpan.attributes['gen_ai.usage.output_tokens'] > 0);
+      assert.equal(turnSpan.attributes['support.cost_usd'], 0);
+      assert.equal(turnSpan.attributes['support.cost.estimated'], true);
+      assert.equal((await fetch(base + '/api/usage')).status, 401);
+      const usage = await (await fetch(base + '/api/usage', { headers: { Cookie: cookie } })).json();
+      const acme = usage.tenants.find((t) => t.tenantId === 'acme');
+      assert.equal(acme.turns, 2);
+      assert.equal(acme.models[0].model, 'demo-scripted');
+      assert.ok(acme.inputTokens > 0 && acme.outputTokens > 0);
+      assert.match(usage.estimate.asOf, /^\d{4}-\d{2}-\d{2}$/);
       const everything = JSON.stringify(before);
       assert.ok(!/reviewerToken/.test(everything));
       const approval = before.approvals[0];

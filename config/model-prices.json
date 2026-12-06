@@ -1,0 +1,11 @@
+{
+  "currency": "USD",
+  "unit": "per million tokens",
+  "asOf": "2026-12-06",
+  "source": "List prices for Anthropic claude-haiku-4-5 and OpenAI gpt-4.1-mini as hard-coded in counterdesk v1 (src/agent-providers.ts). They were copied into this table on the date above and have not been re-checked against the providers' pricing pages since. Verify before relying on cost figures. Models not listed need INPUT_USD_PER_MILLION and OUTPUT_USD_PER_MILLION.",
+  "models": {
+    "claude-haiku-4-5": { "inputPerMillion": 1, "outputPerMillion": 5 },
+    "gpt-4.1-mini": { "inputPerMillion": 0.4, "outputPerMillion": 1.6 },
+    "demo-scripted": { "inputPerMillion": 0, "outputPerMillion": 0 }
+  }
+}

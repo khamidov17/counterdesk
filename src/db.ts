@@ -5,8 +5,8 @@ import type { PoolClient } from 'pg';
 pg.types.setTypeParser(20, (value) => Number(value));
 
 /** One database role per capability. See migrations/001_schema.sql for what each may do. */
-export type Role = 'readonly' | 'ticket' | 'reviewer' | 'worker';
-export const roles: Role[] = ['readonly', 'ticket', 'reviewer', 'worker'];
+export type Role = 'readonly' | 'ticket' | 'reviewer' | 'worker' | 'usage';
+export const roles: Role[] = ['readonly', 'ticket', 'reviewer', 'worker', 'usage'];
 export const roleName = (role: Role) => 'cd_' + role;
 
 const TENANT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;

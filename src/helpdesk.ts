@@ -411,5 +411,6 @@ export async function createHelpdesk(options: Options) {
     /** Pool access for tests and tools that need to inspect the database as a given role. */
     db,
     paymentMode,
+    tenantId: defaultTenant,
   };
 }
