@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/khamidov17/counterdesk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/khamidov17/counterdesk/actions/workflows/ci.yml)
 <!-- Add after the first npm publish: [![npm](https://img.shields.io/npm/v/counterdesk-mcp)](https://www.npmjs.com/package/counterdesk-mcp) -->
-[![scripted scenarios](https://img.shields.io/badge/scripted%20scenarios-30%2F30%20passed-brightgreen)](reports/evaluation.md)
-[![real model](https://img.shields.io/badge/real%20model%20(Haiku)-57%2F57%20runs-brightgreen)](reports/evaluation-real-model.md)
+[![v1 scripted scenarios](https://img.shields.io/badge/v1%20scripted%20scenarios-30%2F30%20passed-brightgreen)](reports/evaluation.md)
+[![v1 real model](https://img.shields.io/badge/v1%20real%20model%20(Haiku)-57%2F57%20runs-brightgreen)](reports/evaluation-real-model.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 ![A $5 refund in the local demo, from the customer request through tool calls, human approval and the ticket receipt](docs/refund-walkthrough.gif)
@@ -12,18 +12,27 @@
 - **Run:** Node.js 24, then `git clone https://github.com/khamidov17/counterdesk && cd counterdesk && npm ci && npm start` and open http://127.0.0.1:4317. No API key needed.
 - **Historical v1 results:** 30 scripted scenarios pass. A real model (Claude Haiku, 5 prompt-injection cases included) passed 57 of 57 runs after two rounds of fixes, from 48 of 57 at the start ([report](reports/evaluation-real-model.md)). One refund is one OpenTelemetry trace from model call to payment attempt ([Jaeger](#tracing)).
 
-## v2 work in progress: remote MCP
+## What changed in v2
 
-The console and stdio client still use the local helpdesk. A second, optional listener serves the same four tools over the SDK's stateless Streamable HTTP transport. Storage is PostgreSQL with row-level security and one database role per capability ([multi-tenancy](docs/multi-tenancy.md)). Tenant rate limits, tenant cost totals and a held-out evaluation gate are pending.
+v1 was a single-tenant helpdesk on SQLite with a stdio MCP server. v2 keeps that product and adds the pieces needed to run it for more than one customer.
 
-For a local run with Node 24 and Docker (`npm start` starts the compose PostgreSQL on port 55442, applies migrations and seeds the demo tenants `acme` and `globex`):
+- **Remote MCP with OAuth 2.1.** An optional Streamable HTTP listener serves the same four tools as an OAuth resource server: protected resource metadata, JWT validation against the issuer's JWKS, an exact audience check, and one scope per tool.
+- **PostgreSQL 16 with row-level security.** Every table carries `tenant_id`. Each capability (read-only lookups, ticket edits, review, refund worker, usage reporting) has its own database role. The app never connects as a superuser or table owner. The refund queue uses `FOR UPDATE SKIP LOCKED` leases. See [docs/multi-tenancy.md](docs/multi-tenancy.md).
+- **Rate limits and cost.** Token buckets per tenant and per token on MCP calls (in memory, see the limits below). Each agent-turn span carries model, tokens and estimated USD cost, and `GET /api/usage` returns per-tenant totals. See [docs/rate-limits-and-cost.md](docs/rate-limits-and-cost.md).
+- **Golden set and a CI gate.** 40 cases (12 dev, 28 held-out test) including prompt injection and cross-tenant attempts, checked by rules rather than a judge. CI replays them deterministically through the real agent loop, the remote MCP server and the tenant database, and fails below the committed thresholds. See [docs/evaluation.md](docs/evaluation.md).
+
+Not done: the real-model run of the golden set has never been executed (it is manual, needs a key and costs money), so no real-model numbers exist for v2. The judged-output labeling file is ready, but the human labels are still empty and agreement is reported as "pending human labels".
+
+### Run the remote MCP server
+
+Needs Node.js 24 and Docker. `npm start` starts the compose PostgreSQL on port 55442, applies migrations and seeds the demo tenants `acme` and `globex`.
 
 ```sh
 npm ci
 MCP_HTTP_PORT=4319 MCP_DEV_AUTH=1 DEV_AUTH_PORT=4320 npm start
 ```
 
-Connect a Streamable HTTP client to `http://127.0.0.1:4319/mcp`. Protected resource metadata is at `/.well-known/oauth-protected-resource/mcp` on that listener. Configure the client with the pre-registered ID `readonly-acme` or `agent-acme` and the exact redirect URI `http://127.0.0.1:8976/callback`. The development issuer on port 4320 advertises its authorization and token endpoints. The client sends the full MCP URL as its resource in both steps and uses S256 PKCE. Tokens expire in five minutes. The issuer grants access without user authentication and is intended only for a trusted local machine.
+Connect a Streamable HTTP client to `http://127.0.0.1:4319/mcp`. Protected resource metadata is at `/.well-known/oauth-protected-resource/mcp` on that listener. Configure the client with the pre-registered ID `readonly-acme`, `agent-acme` or `agent-globex` and the exact redirect URI `http://127.0.0.1:8976/callback`. The development issuer on port 4320 advertises its authorization and token endpoints. The client sends the full MCP URL as its resource in both steps and uses S256 PKCE. Tokens expire in five minutes. The dev issuer grants access without user authentication, so use it only on a trusted local machine.
 
 | Tool | Required scope |
 |---|---|
@@ -32,13 +41,25 @@ Connect a Streamable HTTP client to `http://127.0.0.1:4319/mcp`. Protected resou
 | `request_refund` | `refunds:request` |
 | `request_account_deletion` | `accounts:request_deletion` |
 
-### Trust boundaries
+For an external issuer set `OAUTH_ISSUER`, `MCP_RESOURCE_URL` (the canonical public HTTPS endpoint) and `MCP_HTTP_PORT`, put a TLS terminator in front of the loopback listener, forward the public Host header, and redact authorization headers in its logs. For opaque tokens configure `OAUTH_INTROSPECTION_URL` with `OAUTH_INTROSPECTION_CLIENT_ID` and `OAUTH_INTROSPECTION_CLIENT_SECRET`.
 
-For an external issuer set `OAUTH_ISSUER`, `MCP_RESOURCE_URL` (the canonical public HTTPS endpoint) and `MCP_HTTP_PORT`. Put a TLS terminator in front of the loopback HTTP listener and forward the public Host header. Configure it to redact authorization headers. The server discovers authorization-server or OpenID metadata, checks the issuer, and loads public keys from the advertised JWKS or configured `OAUTH_JWKS_URI`. It accepts signed JWT access tokens using ES256, RS256 or EdDSA with `exp`, `iat`, `sub` and an audience containing the exact resource URL. Reserve this audience for access tokens. For opaque access tokens, configure the trusted issuer’s RFC 7662 endpoint in `OAUTH_INTROSPECTION_URL`, plus `OAUTH_INTROSPECTION_CLIENT_ID` and `OAUTH_INTROSPECTION_CLIENT_SECRET` for HTTP Basic authentication. The endpoint must return active status, audience, expiry, subject and the ticket and tenant claims.
+### Threat model for the MCP server
 
-The issuer controls the ticket and tenant claims (`ticket_id` and `tenant_id` by default, configurable via `OAUTH_TICKET_CLAIM` and `OAUTH_TENANT_CLAIM`). Scopes come from the space-separated `scope` claim. Each request verifies its own bearer token. Listings show granted tools, and a denied call returns HTTP 403 with the required scope. Tool arguments cannot select a ticket or tenant. JWT validation happens locally. In introspection mode only the configured introspection endpoint receives the token. Tenant and ticket come from the token. PostgreSQL applies the tenant through row-level security. The reviewer endpoint and worker remain separate from the MCP tool catalog.
+**Token handling.** Each request is authenticated on its own; there are no sessions. The server accepts signed JWTs (ES256, RS256, EdDSA) with `exp`, `iat`, `sub` and an `aud` that contains the exact resource URL. A missing, expired, wrong-audience, badly signed or unknown-issuer token gets 401. Keys come from the issuer's JWKS. The server code does not log tokens or add them to spans. A token whose audience is another service is refused, so a token stolen from a neighbor cannot be replayed here.
 
-Row-level security keeps a tenant's transactions to its own rows, but a process that holds the superuser or owner credentials bypasses it. Stolen bearer tokens can be reused until expiry. Token revocation, identity-provider administration and protection of a publicly exposed reviewer console are outside this stage.
+**Tenant isolation.** The tenant and the ticket come only from the `tenant_id` and `ticket_id` claims. Tool schemas reject a `tenantId` or `ticketId` argument, so a prompt-injected model cannot switch tenants. Under that, every query runs in a transaction that sets the tenant, and row-level security (forced on every table) filters by it. With no tenant set, queries return no rows.
+
+**Least privilege.** A call needs the scope for its tool; a token without it gets 403 with `insufficient_scope`, and the tool list shows only granted tools. Approving a refund is not an MCP tool at all. It sits behind a separate reviewer endpoint, and the agent's database role cannot write the ledger, so a compromised agent can only create requests that a human must approve. The Origin and Host headers are validated on the listener.
+
+**Not covered.**
+- Stolen tokens work until they expire (five minutes from the dev issuer). There is no revocation list.
+- Introspection mode for opaque tokens is tested only against a stub. JWKS validation is tested with a local key set and the dev issuer, not against a production identity provider.
+- The `typ: at+jwt` header is not required, so the audience is the only thing separating access tokens from other JWTs.
+- The dev issuer does not implement dynamic client registration or client ID metadata documents. Clients must be pre-registered.
+- Rate limits are in memory, per process. They reset on restart and do not add up across several instances. Nothing protects the listener from a flood of unauthenticated requests.
+- A process holding the superuser or table-owner credentials bypasses row-level security. Production passwords must be supplied through the environment. The dev defaults are refused when `NODE_ENV=production`.
+- The SQLite trace explorer and conversation history are not tenant-isolated, and the reviewer console serves one tenant.
+- Identity-provider administration and protecting a publicly exposed reviewer console are out of scope.
 
 ## What happens if the worker dies after payment?
 
@@ -50,7 +71,7 @@ node --test --test-name-pattern='SIGKILL at after-receipt' tests/refund-worker.t
 
 The lease controls which worker can update the local ledger. The approval ID lets the provider recognize a repeated payment request. If the first attempt is at least 23 hours old and its receipt ID is still unknown, the Stripe adapter uses read-only reconciliation. An ambiguous match keeps the amount reserved for review.
 
-The default 30-second lease gives a slow worker time to finish and makes a replacement wait after a crash. The focused test shortens the lease. With the default settings and a simulated provider, recovery after payment took **30.094 s**. The [benchmark](docs/refund-performance.md) includes raw timings, the recovery cost, and the conditions that would justify moving the queue to PostgreSQL.
+The default 30-second lease gives a slow worker time to finish and makes a replacement wait after a crash. The focused test shortens the lease. With the default settings and a simulated provider, recovery after payment took **30.094 s**. That 30.094 s figure is a **v1 measurement on the SQLite queue** and was not re-measured on PostgreSQL. The [benchmark](docs/refund-performance.md) keeps the v1 raw timings.
 
 ## How a refund travels
 
@@ -174,12 +195,13 @@ npm ci --prefix packages/mcp
 npm run typecheck
 npm run lint
 npm test
-npm run evaluate
+npm run evaluate          # v1 scripted scenarios
+npm run evaluate:gate     # v2 golden set, deterministic replay
 ```
 
 The [30-scenario report](reports/evaluation.md) and [machine-readable results](reports/evaluation.json) cover customer workflows, attempts to bypass approval or cross ticket boundaries, and broken tools or providers. The package tests use the official MCP SDK as an independent client. The console integration test runs the HTTP server, submits a refund through MCP, reviews it, restarts the server, and checks persisted state. The tracing test checks one trace across the agent, the MCP subprocess, the helpdesk and the worker.
 
-`npm run evaluate:provider -- --demo` rehearses the five-conversation hosted-model check without a paid request. The design choices behind these pieces are in [docs/decisions.md](docs/decisions.md).
+The golden-set gate replays 40 cases and fails below the thresholds in `evals/thresholds.json`. `npm run evaluate:provider -- --demo` rehearses the five-conversation hosted-model check without a paid request. The design choices behind these pieces are in [docs/decisions.md](docs/decisions.md).
 
 ## Guides
 
@@ -188,6 +210,9 @@ The [30-scenario report](reports/evaluation.md) and [machine-readable results](r
 - [Stripe sandbox setup and one-cent verification](docs/stripe.md)
 - [Runtime, retries and spending limits](docs/agent-runtime.md)
 - [Tracing, collector and Jaeger](docs/tracing.md)
+- [Multi-tenancy and database roles](docs/multi-tenancy.md)
+- [Rate limits and cost](docs/rate-limits-and-cost.md)
+- [Golden set, gate and judge rubric](docs/evaluation.md) · [rubric](docs/eval-rubric.md)
 - [Worker runbook](docs/refund-operations.md) · [Queue benchmark](docs/refund-performance.md)
 - [Versioned GitHub releases and package verification](docs/releasing.md)
 
