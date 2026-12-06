@@ -23,12 +23,13 @@ The application never connects as the superuser that runs migrations or as `cd_o
 | `cd_ticket` | The agent's tools: notes, refund and deletion requests, lookup records, idempotency records | `notes`, `approvals` (INSERT), `lookups`, `responses` | read or write `ledger_entries` or `refund_jobs`; update or delete approvals, tickets, orders |
 | `cd_reviewer` | The human-approval console | approval decisions, `refund_jobs` (enqueue, resume), notes, account deletion | write `ledger_entries` |
 | `cd_worker` | The refund worker | `refund_jobs`, approval status, notes, **`ledger_entries` (INSERT only)** | update or delete ledger rows |
+| `cd_usage` | Model usage per agent turn and the operator's per-tenant cost totals | `usage_events` (INSERT only) | read or write anything else; update or delete usage rows |
 
 `order_balances` is a view over `orders` and the ledger. Roles that may not read the ledger read balances through it. It runs with the owner's rights, and the owner is subject to the same row policies, so it does not widen tenant access.
 
 The ledger is append-only for everyone, and `UNIQUE (tenant_id, approval_id)` allows at most one debit per approval no matter what application code does.
 
-`cd_worker` has one deliberate exception: a second policy lets it read and update `refund_jobs` rows of any tenant so one worker pool can serve all tenants. It switches the transaction to the claimed job's tenant before reading approvals, writing notes or appending to the ledger.
+`cd_worker` and `cd_usage` each have one deliberate exception, a policy that lets them read rows of every tenant (`refund_jobs` for the worker pool, `usage_events` for the cost report). A worker switches the transaction to the claimed job's tenant before reading approvals, writing notes or appending to the ledger. Usage inserts must still match the transaction's tenant.
 
 ## Refund queue
 
