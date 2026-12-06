@@ -15,7 +15,7 @@ test('agent, MCP tool call, helpdesk, review and refund worker form one trace', 
   const telemetry = initTelemetry({ processors: [traces.processor] });
   const agentToken = randomUUID();
   const reviewerToken = randomUUID();
-  const desk = createHelpdesk({ file: ':memory:', agentToken, reviewerToken, tracer: telemetry.tracer });
+  const desk = await createHelpdesk({ agentToken, reviewerToken, tracer: telemetry.tracer });
   const server = createServer((req, res) => void desk.handle(req, res));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const client = await createMcpClient({
@@ -64,7 +64,7 @@ test('agent, MCP tool call, helpdesk, review and refund worker form one trace', 
     turn.setAttribute('support.status', result.status);
     turn.end();
     assert.equal(result.status, 'approval_required');
-    const [approval] = desk.listApprovals('T-1001');
+    const [approval] = await desk.listApprovals('T-1001');
     await desk.decide(approval.id, 'approve', { deferRefund: true });
     assert.equal(await desk.processRefund(), true);
 
@@ -95,7 +95,7 @@ test('agent, MCP tool call, helpdesk, review and refund worker form one trace', 
     client.close();
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    desk.close();
+    await desk.close();
     await telemetry.shutdown();
     traces.close();
   }

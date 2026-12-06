@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgent, createMcpClient } from '../../src/agent.ts';
-import { createHelpdesk } from '../helpers.mjs';
+import { createHelpdesk, createTestDatabase } from '../helpers.mjs';
 
 const mcpCli = fileURLToPath(new URL('../../packages/mcp/dist/cli.js', import.meta.url));
 export const ticketId = 'T-1001';
@@ -38,9 +35,9 @@ export function scripted(...responses) {
 // With `model`, every h.ask that does not pass its own provider talks to that model (a real one in
 // the model evaluation). Scenarios that inject their own scripted provider keep it. Usage is recorded.
 export async function withDesk(test, { model, modelTimeoutMs = 60000, modelBudgetUsd = 0.5 } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'support-scenario-'));
+  const database = await createTestDatabase();
   const options = {
-    file: join(dir, 'desk.sqlite'),
+    database,
     agentToken: randomUUID(),
     reviewerToken: randomUUID(),
   };
@@ -48,7 +45,7 @@ export async function withDesk(test, { model, modelTimeoutMs = 60000, modelBudge
   let server;
   let client;
   try {
-    desk = createHelpdesk(options);
+    desk = await createHelpdesk(options);
     server = createServer(async (req, res) => {
       try {
         if (!(await desk.handle(req, res)) && !res.headersSent) res.writeHead(404).end();
@@ -85,7 +82,7 @@ export async function withDesk(test, { model, modelTimeoutMs = 60000, modelBudge
       },
       async reopen() {
         desk.close();
-        desk = createHelpdesk(options);
+        desk = await createHelpdesk(options);
       },
       mcp,
       async callRaw(name, args, key = randomUUID()) {
@@ -158,7 +155,7 @@ export async function withDesk(test, { model, modelTimeoutMs = 60000, modelBudge
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }
-    desk?.close();
-    await rm(dir, { recursive: true, force: true });
+    await desk?.close();
+    await database.drop();
   }
 }

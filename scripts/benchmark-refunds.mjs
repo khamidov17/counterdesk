@@ -50,14 +50,17 @@ for (let repetition = 1; repetition <= workload.repetitions; repetition++) {
           }
         }),
       );
-      const finished = db.prepare("SELECT count(*) AS n FROM refund_jobs WHERE state='done'");
-      await until(() => finished.get().n === ids.length, 60000);
+      await until(
+        async () =>
+          (await db.query("SELECT count(*)::int AS n FROM refund_jobs WHERE state='done'")).rows[0].n ===
+          ids.length,
+        60000,
+      );
       const elapsed = performance.now() - start;
       const rows = await verify(ids);
-      const latencies = db
-        .prepare('SELECT completed_at-created_at AS ms FROM refund_jobs')
-        .all()
-        .map((r) => r.ms);
+      const latencies = (await db.query('SELECT completed_at-created_at AS ms FROM refund_jobs')).rows.map(
+        (r) => r.ms,
+      );
       return {
         repetition,
         workers: count,
@@ -87,7 +90,7 @@ for (const phase of ['before-send', 'after-receipt']) {
       const start = performance.now();
       const replacement = await worker();
       replacement.start();
-      await until(() => desk.queueSummary().outstanding === 0, workload.leaseMs + 10000);
+      await until(async () => (await desk.queueSummary()).outstanding === 0, workload.leaseMs + 10000);
       const elapsed = performance.now() - start;
       const rows = await verify([id]);
       return {
@@ -102,7 +105,7 @@ for (const phase of ['before-send', 'after-receipt']) {
 const report = {
   measuredAt: new Date().toISOString(),
   node: process.version,
-  sqlite: process.versions.sqlite,
+  postgres: 'postgres:16-alpine',
   platform: process.platform,
   architecture: process.arch,
   kernel: release(),

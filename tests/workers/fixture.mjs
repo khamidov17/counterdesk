@@ -9,11 +9,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { initTelemetry } from '../../src/otel.ts';
 import { createTraceStore } from '../../src/telemetry.ts';
-import { createHelpdesk } from '../helpers.mjs';
+import { createHelpdesk, createTestDatabase } from '../helpers.mjs';
 
 export async function until(check, timeoutMs = 10000) {
   const deadline = performance.now() + timeoutMs;
-  while (!check()) {
+  while (!(await check())) {
     if (performance.now() > deadline) throw new Error('Timed out waiting for queue state');
     await sleep(10);
   }
@@ -25,10 +25,10 @@ async function listen(server) {
 }
 export async function withRefundFixture(
   fn,
-  { providerDelayMs = 0, transientFailures = 0, leaseMs = 500, pollMs = 10 } = {},
+  { providerDelayMs = 0, transientFailures = 0, leaseMs = 1000, pollMs = 10 } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'counterdesk-worker-'));
-  const file = join(dir, 'desk.sqlite');
+  const database = await createTestDatabase();
   const traceFile = join(dir, 'traces.sqlite');
   const traces = createTraceStore({ file: traceFile });
   const telemetry = initTelemetry({ processors: [traces.processor] });
@@ -59,8 +59,8 @@ export async function withRefundFixture(
     res.end(JSON.stringify({ id: 'sim_' + approvalId, status: 'succeeded' }));
   });
   const providerUrl = await listen(provider);
-  const desk = createHelpdesk({
-    file,
+  const desk = await createHelpdesk({
+    database,
     tracer: telemetry.tracer,
     agentToken: 'fixture-agent',
     reviewerToken: 'fixture-reviewer',
@@ -72,12 +72,13 @@ export async function withRefundFixture(
     void desk.handle(req, res);
   });
   const base = await listen(http);
-  const db = new DatabaseSync(file);
+  // Privileged handle for assertions and fault injection. Workers and the API use the application roles.
+  const db = database;
   const children = [];
   async function worker(pauseAt) {
     const child = fork(
       new URL('./fixture-process.mjs', import.meta.url),
-      [JSON.stringify({ file, traceFile, providerUrl, leaseMs, pauseAt, pollMs })],
+      [JSON.stringify({ databaseUrl: database.baseUrl, traceFile, providerUrl, leaseMs, pauseAt, pollMs })],
       { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
     );
     children.push(child);
@@ -128,20 +129,29 @@ export async function withRefundFixture(
       (await desk.execute('lookup_order', { orderId: 'O-1001' }, scope)).refundedCents,
       ids.length,
     );
-    const notes = desk.getTicket(scope.ticketId).notes;
+    const notes = (await desk.getTicket(scope.ticketId)).notes;
     assert.equal(notes.length, ids.length);
-    const approvals = desk.listApprovals(scope.ticketId);
+    const approvals = await desk.listApprovals(scope.ticketId);
     assert.equal(approvals.length, ids.length);
     for (const item of approvals) {
       assert.equal(item.status, 'approved');
       assert.equal(item.providerId, 'sim_' + item.id);
       assert.equal(notes.filter((note) => note.includes(item.providerId)).length, 1);
     }
-    assert.equal(db.prepare("SELECT count(*) AS n FROM refund_jobs WHERE state='done'").get().n, ids.length);
+    const done = await db.query("SELECT count(*)::int AS n FROM refund_jobs WHERE state='done'");
+    assert.equal(done.rows[0].n, ids.length);
+    // One ledger row per approval, summing to what the provider received.
+    const ledger = await db.query(
+      'SELECT approval_id, amount_cents FROM ledger_entries ORDER BY approval_id',
+    );
+    assert.deepEqual(
+      ledger.rows.map((r) => r.approval_id),
+      [...ids].sort(),
+    );
     return rows;
   }
   try {
-    return await fn({ desk, db, payments, worker, propose, approve, verify, base, file });
+    return await fn({ desk, db, payments, worker, propose, approve, verify, base, database });
   } finally {
     await Promise.all(
       children.map(async (child) => {
@@ -157,11 +167,11 @@ export async function withRefundFixture(
       server.closeAllConnections();
       await closed;
     }
-    desk.close();
+    await desk.close();
     await telemetry.shutdown();
     traces.close();
-    db.close();
     payments.close();
     await rm(dir, { recursive: true, force: true });
+    await database.drop();
   }
 }

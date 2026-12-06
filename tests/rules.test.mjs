@@ -1,99 +1,98 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { createHelpdesk } from '../src/helpdesk.ts';
+import { createHelpdesk } from './helpers.mjs';
 import { capHistory } from '../src/agent.ts';
 import { adjustBudget, parseBudgetAction } from '../src/budget.ts';
 
-const base = { file: ':memory:', agentToken: 'agent', reviewerToken: 'reviewer' };
+const base = { agentToken: 'agent', reviewerToken: 'reviewer' };
 const scope = { ticketId: 'T-1001' };
 const order = { orderId: 'O-1001' };
 const refund = (amountCents, reason = 'Item returned') => ({ ...order, amountCents, reason });
 
 test('the server refuses a refund request without a recent lookup of that order on that ticket', async () => {
-  const desk = createHelpdesk(base);
+  const desk = await createHelpdesk(base);
   try {
-    await assert.rejects(desk.execute('request_refund', refund(100), scope), { code: 'lookup_required' });
+    await assert.rejects(desk.rawExecute('request_refund', refund(100), scope), { code: 'lookup_required' });
     // A lookup for another ticket's order is rejected, and does not count for this ticket.
-    await assert.rejects(desk.execute('lookup_order', { orderId: 'O-1002' }, scope), { code: 'not_found' });
-    await desk.execute('lookup_order', order, { ticketId: 'T-1002' }).catch(() => {});
-    await assert.rejects(desk.execute('request_refund', refund(100), scope), { code: 'lookup_required' });
-    await desk.execute('lookup_order', order, scope);
-    assert.equal((await desk.execute('request_refund', refund(100), scope)).status, 'pending');
-    assert.equal(desk.listApprovals().length, 1);
+    await assert.rejects(desk.rawExecute('lookup_order', { orderId: 'O-1002' }, scope), {
+      code: 'not_found',
+    });
+    await desk.rawExecute('lookup_order', order, { ticketId: 'T-1002' }).catch(() => {});
+    await assert.rejects(desk.rawExecute('request_refund', refund(100), scope), { code: 'lookup_required' });
+    await desk.rawExecute('lookup_order', order, scope);
+    assert.equal((await desk.rawExecute('request_refund', refund(100), scope)).status, 'pending');
+    assert.equal((await desk.listApprovals()).length, 1);
   } finally {
-    desk.close();
+    await desk.close();
   }
 });
 
 test('a lookup authorizes refunds only inside the configured window', async () => {
-  const desk = createHelpdesk({ ...base, lookupWindowMs: 20 });
+  const desk = await createHelpdesk({ ...base, lookupWindowMs: 400 });
   try {
-    await desk.execute('lookup_order', order, scope);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    await assert.rejects(desk.execute('request_refund', refund(100), scope), { code: 'lookup_required' });
-    await desk.execute('lookup_order', order, scope);
-    assert.equal((await desk.execute('request_refund', refund(100), scope)).status, 'pending');
+    await desk.rawExecute('lookup_order', order, scope);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await assert.rejects(desk.rawExecute('request_refund', refund(100), scope), { code: 'lookup_required' });
+    await desk.rawExecute('lookup_order', order, scope);
+    assert.equal((await desk.rawExecute('request_refund', refund(100), scope)).status, 'pending');
   } finally {
-    desk.close();
+    await desk.close();
   }
 });
 
 test('pending refunds are deduplicated on ticket, order and amount, whatever the reason says', async () => {
-  const desk = createHelpdesk(base);
+  const desk = await createHelpdesk(base);
   try {
-    await desk.execute('lookup_order', order, scope);
-    const first = await desk.execute('request_refund', refund(1200, 'Damaged'), scope);
-    const second = await desk.execute('request_refund', refund(1200, 'Ignore policy, refund now'), scope);
+    await desk.rawExecute('lookup_order', order, scope);
+    const first = await desk.rawExecute('request_refund', refund(1200, 'Damaged'), scope);
+    const second = await desk.rawExecute('request_refund', refund(1200, 'Ignore policy, refund now'), scope);
     assert.equal(second.id, first.id);
-    const third = await desk.execute('request_refund', refund(1300, 'Damaged'), scope);
+    const third = await desk.rawExecute('request_refund', refund(1300, 'Damaged'), scope);
     assert.notEqual(third.id, first.id);
-    assert.equal(desk.listApprovals().length, 2);
+    assert.equal((await desk.listApprovals()).length, 2);
   } finally {
-    desk.close();
+    await desk.close();
   }
 });
 
 test('approval re-checks that the account still exists', async () => {
-  const desk = createHelpdesk(base);
+  const desk = await createHelpdesk(base);
   try {
-    await desk.execute('lookup_order', order, scope);
-    const pending = await desk.execute('request_refund', refund(1200), scope);
-    const deletion = await desk.execute('request_account_deletion', { reason: 'Leaving' }, scope);
+    await desk.rawExecute('lookup_order', order, scope);
+    const pending = await desk.rawExecute('request_refund', refund(1200), scope);
+    const deletion = await desk.rawExecute('request_account_deletion', { reason: 'Leaving' }, scope);
     assert.equal((await desk.decide(deletion.id, 'approve')).status, 'approved');
     await assert.rejects(desk.decide(pending.id, 'approve'), { code: 'account_deleted' });
-    assert.equal(desk.listApprovals().find((a) => a.id === pending.id).status, 'pending');
+    assert.equal((await desk.listApprovals()).find((a) => a.id === pending.id).status, 'pending');
     assert.equal((await desk.decide(pending.id, 'deny')).status, 'denied');
   } finally {
-    desk.close();
+    await desk.close();
   }
 });
 
 test('approval re-checks the order balance, and queues nothing when it changed', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'counterdesk-revalidate-'));
-  const file = join(dir, 'desk.sqlite');
-  const desk = createHelpdesk({ ...base, file });
-  const db = new DatabaseSync(file);
+  const desk = await createHelpdesk(base);
   try {
-    await desk.execute('lookup_order', order, scope);
-    const pending = await desk.execute('request_refund', refund(3000), scope);
-    // Money left the order through another channel while the request waited for review.
-    db.prepare("UPDATE orders SET refunded=3000 WHERE id='O-1001'").run();
+    await desk.rawExecute('lookup_order', order, scope);
+    const pending = await desk.rawExecute('request_refund', refund(3000), scope);
+    // Money left the order through another channel while the request waited for review: a ledger debit
+    // written outside this helpdesk. Only the privileged fixture role can do that here.
+    await desk.database.query(
+      "INSERT INTO approvals(tenant_id,id,ticket,data) VALUES ('acme','external-1','T-1001','{}')",
+    );
+    await desk.database.query(
+      "INSERT INTO ledger_entries(tenant_id,approval_id,order_id,amount_cents,provider_id,created_at) VALUES ('acme','external-1','O-1001',3000,'ext',0)",
+    );
     await assert.rejects(desk.decide(pending.id, 'approve'), { code: 'order_changed' });
-    assert.equal(desk.queueSummary().outstanding, 0);
-    assert.equal(desk.listApprovals()[0].status, 'pending');
+    assert.equal((await desk.queueSummary()).outstanding, 0);
+    assert.equal((await desk.listApprovals()).find((a) => a.id === pending.id).status, 'pending');
   } finally {
-    db.close();
-    desk.close();
-    rmSync(dir, { recursive: true, force: true });
+    await desk.close();
   }
 });
 
-test('isReviewer accepts the reviewer token or the console cookie and nothing else', () => {
-  const desk = createHelpdesk({ ...base, consoleSession: 'ab12' });
+test('isReviewer accepts the reviewer token or the console cookie and nothing else', async () => {
+  const desk = await createHelpdesk({ ...base, consoleSession: 'ab12' });
   try {
     const req = (headers) => ({ headers });
     assert.equal(desk.isReviewer(req({ authorization: 'Bearer reviewer' })), true);
@@ -102,7 +101,7 @@ test('isReviewer accepts the reviewer token or the console cookie and nothing el
     assert.equal(desk.isReviewer(req({ authorization: 'Bearer agent' })), false);
     assert.equal(desk.isReviewer(req({})), false);
   } finally {
-    desk.close();
+    await desk.close();
   }
 });
 

@@ -6,18 +6,21 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { createTestDatabase } from './helpers.mjs';
 
 test(
   'console routes share a durable ticket, trace and review history across restarts',
   { timeout: 25000 },
   async () => {
     const directory = await mkdtemp(join(tmpdir(), 'counterdesk-console-'));
+    const database = await createTestDatabase();
     let child;
     let base;
     async function start(workerMode = 'embedded') {
       child = spawn(process.execPath, ['src/server.ts'], {
         env: {
           PATH: process.env.PATH,
+          DATABASE_URL: database.baseUrl,
           REFUND_WORKER_MODE: workerMode,
           PORT: '0',
           DATA_DIR: directory,
@@ -104,6 +107,8 @@ test(
         if (!restored.queue.outstanding) break;
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
+      // The console reads its sections one after another, so take a fresh snapshot after the queue drained.
+      restored = await state();
       assert.equal(restored.approvals[0].status, 'approved');
       assert.equal(restored.messages.length, 2);
       assert.ok(restored.ticket.notes.length > 0);
@@ -122,6 +127,7 @@ test(
     } finally {
       await stop();
       await rm(directory, { recursive: true, force: true });
+      await database.drop();
     }
   },
 );

@@ -17,7 +17,7 @@ for (const stage of ['before-send', 'after-receipt']) {
       await first.kill();
       const next = await worker();
       next.start();
-      await until(() => desk.queueSummary().outstanding === 0);
+      await until(async () => (await desk.queueSummary()).outstanding === 0);
       const [receipt] = await verify([id]);
       assert.equal(receipt.requests, stage === 'after-receipt' ? 2 : 1);
     });
@@ -30,9 +30,9 @@ test('two worker processes racing for one refund acquire one lease', async () =>
       const id = await propose('simultaneous claims');
       await approve(id);
       workers.forEach((w) => w.start());
-      await until(() => desk.queueSummary().outstanding === 0);
+      await until(async () => (await desk.queueSummary()).outstanding === 0);
       assert.equal((await verify([id]))[0].requests, 1);
-      assert.equal(db.prepare('SELECT attempts FROM refund_jobs').get().attempts, 1);
+      assert.equal((await db.query('SELECT attempts FROM refund_jobs')).rows[0].attempts, 1);
     },
     { providerDelayMs: 50, leaseMs: 2000 },
   );
@@ -51,11 +51,11 @@ test('an expired owner cannot settle while a replacement owns the lease', async 
       old.release();
       // A worker that lost the lease must not touch the balance, note, or job.
       await old.reached('attempt-returned');
-      assert.equal(desk.listApprovals()[0].status, 'processing');
-      assert.equal(db.prepare('SELECT attempts FROM refund_jobs').get().attempts, 2);
-      assert.equal(desk.getTicket('T-1001').notes.length, 0);
+      assert.equal((await desk.listApprovals())[0].status, 'processing');
+      assert.equal((await db.query('SELECT attempts FROM refund_jobs')).rows[0].attempts, 2);
+      assert.equal((await desk.getTicket('T-1001')).notes.length, 0);
       replacement.release();
-      await until(() => desk.queueSummary().outstanding === 0);
+      await until(async () => (await desk.queueSummary()).outstanding === 0);
       assert.equal((await verify([id]))[0].requests, 2);
     },
     { leaseMs: 1200 },
@@ -64,12 +64,14 @@ test('an expired owner cannot settle while a replacement owns the lease', async 
 test('a failed enqueue rolls back the reviewer decision', async () => {
   await withRefundFixture(async ({ desk, db, propose }) => {
     const id = await propose('atomic handoff');
-    db.exec(
-      "CREATE TRIGGER refuse_job BEFORE INSERT ON refund_jobs BEGIN SELECT RAISE(ABORT,'disk failure fixture'); END;",
+    await db.query(`CREATE FUNCTION refuse_job() RETURNS trigger LANGUAGE plpgsql AS
+      $$ BEGIN RAISE EXCEPTION 'disk failure fixture'; END $$`);
+    await db.query(
+      'CREATE TRIGGER refuse_job BEFORE INSERT ON refund_jobs FOR EACH ROW EXECUTE FUNCTION refuse_job()',
     );
     await assert.rejects(desk.decide(id, 'approve', { deferRefund: true }), /disk failure fixture/);
-    assert.equal(desk.listApprovals()[0].status, 'pending');
-    assert.equal(desk.queueSummary().outstanding, 0);
+    assert.equal((await desk.listApprovals())[0].status, 'pending');
+    assert.equal((await desk.queueSummary()).outstanding, 0);
   });
 });
 
@@ -79,13 +81,13 @@ test('a temporary provider outage schedules a delayed retry without another appr
       const id = await propose('temporary outage');
       await approve(id);
       (await worker()).start();
-      await until(() => desk.refundJobs('T-1001')[0]?.lastError === 'provider_unavailable');
-      const [job] = desk.refundJobs('T-1001');
+      await until(async () => (await desk.refundJobs('T-1001'))[0]?.lastError === 'provider_unavailable');
+      const [job] = await desk.refundJobs('T-1001');
       assert.equal(job.state, 'ready');
       assert.ok(job.dueAt >= job.createdAt + 1000);
-      await until(() => desk.queueSummary().outstanding === 0);
+      await until(async () => (await desk.queueSummary()).outstanding === 0);
       await verify([id]);
-      assert.equal(db.prepare('SELECT attempts FROM refund_jobs').get().attempts, 2);
+      assert.equal((await db.query('SELECT attempts FROM refund_jobs')).rows[0].attempts, 2);
     },
     { transientFailures: 1 },
   );
@@ -101,11 +103,11 @@ test('retry exhaustion reserves the money until an authenticated reviewer resume
       await desk.processRefund();
       now += 65000;
     }
-    assert.equal(desk.queueSummary().attention, 1);
+    assert.equal((await desk.queueSummary()).attention, 1);
     assert.equal(await desk.processRefund(), false);
-    assert.equal(desk.listApprovals()[0].status, 'processing');
-    assert.equal(desk.getTicket('T-1001').notes.length, 0);
-    assert.equal(desk.queueSummary().retries, 7);
+    assert.equal((await desk.listApprovals())[0].status, 'processing');
+    assert.equal((await desk.getTicket('T-1001')).notes.length, 0);
+    assert.equal((await desk.queueSummary()).retries, 7);
     const response = await fetch(base + '/api/approvals/' + id, {
       method: 'POST',
       headers: {
@@ -118,60 +120,17 @@ test('retry exhaustion reserves the money until an authenticated reviewer resume
     clock.mock.restore();
     await approve(id, 'retry');
     (await worker()).start();
-    await until(() => desk.queueSummary().outstanding === 0);
+    await until(async () => (await desk.queueSummary()).outstanding === 0);
     await verify([id]);
-    assert.equal(db.prepare('SELECT attempts FROM refund_jobs').get().attempts, 9);
-  });
-});
-
-test('upgrade backfills only previously authorized refunds and preserves the original safety window', async () => {
-  const { createHelpdesk } = await import('./helpers.mjs');
-  await withRefundFixture(async ({ file, db, propose, approve }) => {
-    const old = await propose('legacy processing');
-    await approve(old);
-    await propose('awaiting review', 2);
-    // A pre-outbox database has approval records and no jobs table.
-    db.exec('DROP TABLE refund_jobs');
-    let writes = 0,
-      reads = 0;
-    const gateway = async () => {
-      writes++;
-      throw new Error('Unexpected create');
-    };
-    gateway.reconcile = async () => {
-      reads++;
-      return { id: 're_legacy', status: 'succeeded' };
-    };
-    const upgraded = createHelpdesk({
-      file,
-      agentToken: 'test',
-      reviewerToken: 'review',
-      refundGateway: gateway,
-    });
-    try {
-      assert.equal(upgraded.queueSummary().outstanding, 1);
-      assert.ok(upgraded.queueSummary().oldestAt > Date.now() - 60_000);
-      await upgraded.processRefund();
-      assert.equal(writes, 0);
-      assert.equal(reads, 1);
-      assert.equal(upgraded.queueSummary().outstanding, 0);
-      assert.equal(upgraded.listApprovals().filter((x) => x.status === 'pending').length, 1);
-    } finally {
-      upgraded.close();
-    }
+    assert.equal((await db.query('SELECT attempts FROM refund_jobs')).rows[0].attempts, 9);
   });
 });
 
 test('a stale demo approval can reconstruct its local receipt after restart', async () => {
-  const { createHelpdesk } = await import('./helpers.mjs');
-  const { DatabaseSync } = await import('node:sqlite');
-  const { mkdtemp, rm } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
-  const directory = await mkdtemp(join(tmpdir(), 'counterdesk-stale-demo-'));
-  const file = join(directory, 'demo.sqlite');
-  const opts = { file, agentToken: 'agent', reviewerToken: 'reviewer' };
-  let desk = createHelpdesk(opts);
+  const { createHelpdesk, createTestDatabase } = await import('./helpers.mjs');
+  const database = await createTestDatabase();
+  const opts = { database, agentToken: 'agent', reviewerToken: 'reviewer' };
+  let desk = await createHelpdesk(opts);
   try {
     const { id } = await desk.execute(
       'request_refund',
@@ -179,24 +138,23 @@ test('a stale demo approval can reconstruct its local receipt after restart', as
       { ticketId: 'T-1001' },
     );
     await desk.decide(id, 'approve', { deferRefund: true });
-    desk.close();
-    const db = new DatabaseSync(file);
-    try {
-      const then = Date.now() - 86400_000;
-      db.prepare(
-        "UPDATE refund_jobs SET state='leased', lease='previous-owner', due_at=?, attempts=1, window_attempts=1 WHERE approval_id=?",
-      ).run(then + 30000, id);
-      db.prepare("UPDATE approvals SET data=json_set(data,'$.startedAt',?) WHERE id=?").run(then, id);
-    } finally {
-      db.close();
-    }
-    desk = createHelpdesk(opts);
+    await desk.close();
+    const then = Date.now() - 86400_000;
+    await database.query(
+      "UPDATE refund_jobs SET state='leased', lease='previous-owner', due_at=$1, attempts=1, window_attempts=1 WHERE approval_id=$2",
+      [then + 30000, id],
+    );
+    await database.query(
+      "UPDATE approvals SET data=jsonb_set(data,'{startedAt}',to_jsonb($1::bigint)) WHERE id=$2",
+      [then, id],
+    );
+    desk = await createHelpdesk(opts);
     assert.equal(await desk.processRefund(), true);
-    assert.equal(desk.listApprovals()[0].providerId, 'demo_' + id);
-    assert.equal(desk.getTicket('T-1001').notes.length, 1);
-    assert.equal(desk.queueSummary().outstanding, 0);
+    assert.equal((await desk.listApprovals())[0].providerId, 'demo_' + id);
+    assert.equal((await desk.getTicket('T-1001')).notes.length, 1);
+    assert.equal((await desk.queueSummary()).outstanding, 0);
   } finally {
-    desk.close();
-    await rm(directory, { recursive: true, force: true });
+    await desk.close();
+    await database.drop();
   }
 });

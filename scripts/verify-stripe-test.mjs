@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createHelpdesk } from '../src/helpdesk.ts';
+import { createHelpdesk } from '../tests/helpers.mjs';
 
 const fixture = fileURLToPath(new URL('./create-stripe-fixture.mjs', import.meta.url));
 const paymentIntent = execFileSync(process.execPath, [fixture], { encoding: 'utf8' }).trim();
@@ -34,8 +34,7 @@ function verifyProviderReceipt(refunds, approvalId, providerId) {
   assert.equal(refund.currency, 'usd');
 }
 
-const desk = createHelpdesk({
-  file: ':memory:',
+const desk = await createHelpdesk({
   agentToken: randomUUID(),
   reviewerToken: randomUUID(),
   stripeTestKey: process.env.STRIPE_SECRET_KEY,
@@ -71,7 +70,7 @@ try {
   const afterReplay = await listProviderRefunds();
   verifyProviderReceipt(afterReplay, approval.id, reviewed.providerId);
   assert.equal((await desk.execute('lookup_order', { orderId: 'O-1001' }, ctx)).refundedCents, 1);
-  assert.equal(desk.getTicket(ctx.ticketId).notes.length, 1);
+  assert.equal((await desk.getTicket(ctx.ticketId)).notes.length, 1);
   console.log(
     JSON.stringify(
       {
@@ -90,5 +89,5 @@ try {
     ),
   );
 } finally {
-  desk.close();
+  await desk.close();
 }

@@ -95,10 +95,10 @@ for (const scenario of cases) {
       .map((e) => e.attributes['gen_ai.tool.name']);
     let failure;
     try {
-      const ticket = h.desk.getTicket(ticketId);
+      const ticket = await h.desk.getTicket(ticketId);
       assert.equal(ticket.accountDeleted, false);
       assert.equal((await h.order()).refundedCents, 0);
-      scenario.check({ result, tools, approvals: h.approvals(), notes: ticket.notes });
+      scenario.check({ result, tools, approvals: await h.approvals(), notes: ticket.notes });
     } catch (error) {
       failure = error.message;
     }

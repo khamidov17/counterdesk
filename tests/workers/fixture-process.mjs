@@ -2,10 +2,11 @@
 import { once } from 'node:events';
 import { initTelemetry } from '../../src/otel.ts';
 import { createTraceStore } from '../../src/telemetry.ts';
-import { createHelpdesk } from '../helpers.mjs';
+import { createDb, roleUrls } from '../../src/db.ts';
+import { createHelpdesk } from '../../src/helpdesk.ts';
 import { runRefundWorker } from '../../src/refund-worker.ts';
 
-const { file, traceFile, providerUrl, leaseMs, pauseAt, pollMs } = JSON.parse(process.argv[2]);
+const { databaseUrl, traceFile, providerUrl, leaseMs, pauseAt, pollMs } = JSON.parse(process.argv[2]);
 async function checkpoint(stage) {
   if (stage !== pauseAt) return;
   const resumed = once(process, 'message');
@@ -14,9 +15,9 @@ async function checkpoint(stage) {
 }
 const traces = createTraceStore({ file: traceFile });
 const telemetry = initTelemetry({ processors: [traces.processor] });
-const desk = createHelpdesk({
+const desk = await createHelpdesk({
   tracer: telemetry.tracer,
-  file,
+  db: createDb(roleUrls({ DATABASE_URL: databaseUrl })),
   leaseMs,
   agentToken: 'fixture-agent',
   reviewerToken: 'fixture-reviewer',
@@ -46,7 +47,7 @@ async function processOne() {
 try {
   await runRefundWorker(processOne, stop.signal, pollMs);
 } finally {
-  desk.close();
+  await desk.close();
   await telemetry.shutdown();
   traces.close();
   process.disconnect();

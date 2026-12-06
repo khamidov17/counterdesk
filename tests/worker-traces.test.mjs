@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { initTelemetry } from '../src/otel.ts';
 import { traceRefundAttempt } from '../src/helpdesk-tracing.ts';
 import { createTraceStore } from '../src/telemetry.ts';
-import { createHelpdesk } from './helpers.mjs';
+import { createHelpdesk, createTestDatabase } from './helpers.mjs';
 
 for (const workerMode of ['embedded', 'external'])
   test(
@@ -19,6 +19,7 @@ for (const workerMode of ['embedded', 'external'])
     { timeout: 15000 },
     async (t) => {
       const dir = await mkdtemp(join(tmpdir(), 'counterdesk-external-trace-'));
+      const database = await createTestDatabase();
       const batches = [];
       const services = new Set();
       const collector = createServer(async (req, res) => {
@@ -34,6 +35,7 @@ for (const workerMode of ['embedded', 'external'])
       await once(collector, 'listening');
       const env = {
         PATH: process.env.PATH,
+        DATABASE_URL: database.baseUrl,
         PORT: '0',
         DATA_DIR: dir,
         REFUND_WORKER_MODE: workerMode,
@@ -59,6 +61,7 @@ for (const workerMode of ['embedded', 'external'])
         collector.closeAllConnections();
         await done;
         await rm(dir, { force: true, recursive: true });
+        await database.drop();
       });
       const api = start('src/server.ts');
       let origin;
@@ -170,8 +173,7 @@ test('a failed gateway and a late receipt expose retry and fencing outcomes', as
   const { traces, telemetry } = telemetryFor(':memory:');
   let deliver;
   let fail = true;
-  const desk = createHelpdesk({
-    file: ':memory:',
+  const desk = await createHelpdesk({
     agentToken: 'agent',
     reviewerToken: 'reviewer',
     leaseMs: 20,
@@ -202,6 +204,7 @@ test('a failed gateway and a late receipt expose retry and fencing outcomes', as
     );
     await desk.decide(second.id, 'approve', { deferRefund: true });
     const slow = desk.processRefund();
+    for (let i = 0; i < 200 && traces.list()[0].status !== 'running'; i++) await delay(10);
     assert.equal(traces.list()[0].status, 'running');
     await delay(40);
     deliver({ id: 'receipt', status: 'succeeded' });
@@ -209,7 +212,7 @@ test('a failed gateway and a late receipt expose retry and fencing outcomes', as
     assert.equal(traces.list()[0].status, 'fenced');
     assert.ok(!JSON.stringify(traces.list()).includes('secret provider payload'));
   } finally {
-    desk.close();
+    await desk.close();
     await telemetry.shutdown();
     traces.close();
   }
@@ -234,8 +237,7 @@ test('trace failures at claim and settlement preserve committed refunds and boun
       return span(name);
     },
   };
-  const desk = createHelpdesk({
-    file: ':memory:',
+  const desk = await createHelpdesk({
     agentToken: 'agent',
     reviewerToken: 'reviewer',
     tracer,
@@ -254,10 +256,10 @@ test('trace failures at claim and settlement preserve committed refunds and boun
       assert.equal((await desk.decide(id, 'approve')).status, 'approved');
     }
     assert.equal(await desk.processRefund(), false);
-    assert.equal(desk.queueSummary().outstanding, 0);
+    assert.equal((await desk.queueSummary()).outstanding, 0);
     const order = await desk.execute('lookup_order', { orderId: 'O-1001' }, { ticketId: 'T-1001' });
     assert.equal(order.refundedCents, 2);
-    assert.equal(desk.getTicket('T-1001').notes.length, 2);
+    assert.equal((await desk.getTicket('T-1001')).notes.length, 2);
     assert.equal(providerCalls, 2);
     assert.equal(warnings.mock.calls.length, 1);
     assert.deepEqual(warnings.mock.calls[0].arguments, [
@@ -265,6 +267,6 @@ test('trace failures at claim and settlement preserve committed refunds and boun
       { code: 'REFUND_TRACE_UNAVAILABLE' },
     ]);
   } finally {
-    desk.close();
+    await desk.close();
   }
 });
