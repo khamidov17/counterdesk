@@ -234,6 +234,9 @@ export function createHelpdesk(options: Options) {
   }
 
   async function execute(name: string, input: unknown, context: ToolContext): Promise<unknown> {
+    // The local SQLite fixture belongs to one tenant. Refuse foreign principals before any query.
+    if (context.tenantId !== undefined && context.tenantId !== 'acme')
+      return fail(403, 'tenant_denied', 'This database is unavailable to the tenant.');
     const action = parse(name, input);
     const { ticketId, idempotencyKey: key } = context;
     if (key !== undefined && (typeof key !== 'string' || !/^[\w.:/-]{1,200}$/.test(key))) {

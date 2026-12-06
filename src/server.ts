@@ -9,6 +9,7 @@ import { createHelpdesk, HelpdeskError } from './helpdesk.ts';
 import { runRefundWorker } from './refund-worker.ts';
 import { contextOf, failSpan, initTelemetry, SpanKind } from './otel.ts';
 import { providerFromEnv } from './provider-env.ts';
+import { startRemoteMcp } from './mcp-remote.ts';
 import { createTraceStore } from './telemetry.ts';
 
 const env = process.env;
@@ -281,8 +282,11 @@ server.listen(port, '127.0.0.1', () => {
   if (address && typeof address === 'object')
     console.log('Counterdesk ready at http://127.0.0.1:' + address.port);
 });
+// Optional remote MCP endpoint (Streamable HTTP, OAuth 2.1 resource server). Off unless MCP_HTTP_PORT is set.
+const remote = env.MCP_HTTP_PORT ? await startRemoteMcp(env, desk.execute) : undefined;
 function stop() {
   workerStop.abort();
+  void remote?.close();
   server.close(async () => {
     await worker;
     try {

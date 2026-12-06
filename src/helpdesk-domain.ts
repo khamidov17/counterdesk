@@ -132,6 +132,8 @@ export interface RefundOutcome {
   errorCode?: string;
 }
 export interface ToolContext {
+  /** Set by transports that authenticate a tenant (the remote MCP server takes it from the verified token). */
+  tenantId?: string;
   ticketId: string;
   idempotencyKey?: string;
   /** W3C trace context of the caller, recorded with any approval this call creates. */
